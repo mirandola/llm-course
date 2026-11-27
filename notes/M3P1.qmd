@@ -1,0 +1,669 @@
+---
+title: "The Llama recipe, the three families, and the escapes from the dense block"
+subtitle: "Module 2 · Lecture 2 (M3P1) · Week 3"
+author: "Heudson Mirandola"
+date: "2026-11-10"
+number-sections: true
+---
+
+# Introduction {#introduction .unnumbered}
+
+Week 2 ended with a complete decoder-only Transformer in 70 lines of code, and with the remark that its structure has been stable since 2019. This lecture is about what is *not* stable. It has three parts, of decreasing depth.
+
+The first part opens the block and replaces its pieces, one at a time, by the versions that current models use: pre-normalization with RMSNorm instead of LayerNorm, a gated MLP (SwiGLU) instead of the GELU MLP, rotary position embeddings (RoPE) instead of a table of positions, grouped-query attention (GQA) instead of full multi-head attention. The combination is known as the **Llama recipe**, after the model family that fixed it, and with small variations it is what almost every open-weight model released since 2023 implements. The second part steps back from the block to the model: the same block, with a different attention mask and a different training objective, gives the **three families** --- encoder-only, decoder-only, encoder--decoder. The third part is an overview of the three ideas that try to escape the cost structure computed in Week 2: **mixture of experts**, which attacks the $12Ld^2$ term, and **linear attention** and **state-space models**, which attack the $n^2$ term.
+
+One idea organizes the lecture:
+
+> **None of the changes between GPT-2 and a current model is about what the network can represent. Each one moves a cost: of optimization (pre-norm), of wall-clock time (RMSNorm), of parameters per unit of quality (SwiGLU, mixture of experts), of what must be learned from data (RoPE), of memory at inference (GQA, state-space models). To understand an architecture is to know which cost each piece pays for.**
+
+Section 1 is the recipe: five substitutions, each with its formula, its reason and its price, then the assembled block and its parameter count. Section 2 is the three families, presented as three masks. Section 3 is the overview of the escapes, with one proposition for each that states precisely what is gained and what is given up. Section 4 puts the accounting to work on the configuration file of a real model.
+
+**Prerequisites.** The notes of Week 2 (M2P1), in particular the block of Section 3.4, the parameter and FLOP counts of Sections 3.5--3.6, the prefix property of Section 2.4 and the rotation of Appendix A.3. Complex numbers at the level of $e^{i\phi} = \cos\phi + i\sin\phi$. For Section 3.4, the solution of a linear ordinary differential equation with constant coefficients.
+
+**Conventions.** Those of Week 2: vectors are columns, sequences are stacked as rows of $H\in\mathbb{R}^{n\times d}$, $d$ is the width, $n$ the sequence length, $V$ the vocabulary size, $L$ the number of layers, $h$ the number of heads, $d_k = d/h$ the dimension of a head. New in this lecture: $h_{kv}$ is the number of key--value heads, $m$ the hidden width of the MLP, $\theta$ the base of the rotary frequencies, $E$ the number of experts and $k$ the number of experts active per token. $R(\phi)$ is the rotation of the plane by the angle $\phi$, $$R(\phi) = \begin{pmatrix}\cos\phi & -\sin\phi\\ \sin\phi & \cos\phi\end{pmatrix},$$ which acts on a pair $(x_1,x_2)$ as multiplication of the complex number $x_1 + ix_2$ by $e^{i\phi}$.
+
+# The Llama recipe
+
+## What changed, at a glance
+
+The block of Week 2 was $$H \leftarrow H + \mathrm{MHA}\big(\mathrm{LN}_1(H)\big),\qquad H \leftarrow H + \mathrm{MLP}\big(\mathrm{LN}_2(H)\big),$$ with learned absolute positions added once, at the input. The block of a Llama-class model has the same two lines. What differs is inside each symbol:
+
+| Piece | GPT-2 (2019) | Llama recipe (2023--) | What it pays for | Section |
+|:--|:--|:--|:--|:-:|
+| Normalization placement | pre-norm | pre-norm | trainability at depth | 1.2 |
+| Normalization | LayerNorm | RMSNorm | wall-clock time | 1.3 |
+| MLP | GELU, 2 matrices, $m = 4d$ | SwiGLU, 3 matrices, $m\approx\tfrac83 d$ | quality per parameter | 1.4 |
+| Position | learned table, added at input | RoPE, applied to $q,k$ in every layer | relative offsets for free; no length limit in the code | 1.5 |
+| Keys and values | $h$ heads | $h_{kv} < h$ heads (GQA) | KV-cache memory | 1.6 |
+| Biases, dropout | yes | no | simplicity | 1.7 |
+
+The recipe was not designed as a whole. RMSNorm is from 2019, SwiGLU from 2020 (with roots in 2017), RoPE from 2021, GQA from 2023 (multi-query attention from 2019). Llama (Touvron et al., 2023) combined the first three; Llama 2 added GQA in its largest model and Llama 3 at every size. Mistral, Qwen, Gemma, DeepSeek, Phi and most of what has been released since use the same combination with minor variations, which is what makes it worth a lecture: learn this block and you can read the code of almost any current model.
+
+## Pre-normalization, revisited
+
+Week 2 (Section 3.2) stated the difference between **post-norm**, $h\leftarrow\mathrm{LN}(h+f(h))$, and **pre-norm**, $h\leftarrow h+f(\mathrm{LN}(h))$, and adopted the second. Here is the reason, in two steps.
+
+**The stream in pre-norm grows like $\sqrt{l}$.** In pre-norm, every sublayer reads a normalized input, so the scale of what it writes does not depend on the scale of the stream. At initialization the $2L$ contributions $f_1,\dots,f_{2L}$ are roughly uncorrelated vectors of comparable squared norm, say $\sigma_f^2 d$, and the stream after $l$ sublayers has $$\mathbb{E}\,\|h^{(l)}\|^2 \;\approx\; \|h^{(0)}\|^2 + l\,\sigma_f^2\,d .$$ The norm grows like $\sqrt{l}$, and the *relative* change caused by sublayer $l$ is of order $1/\sqrt{l}$: late layers make small corrections to a large vector. Since the output of the network is read through a final normalization, which sees only the direction of the stream, a perturbation of a late layer's weights moves the output by a factor $1/\sqrt{L}$ less than it would if the stream had unit scale.
+
+**In post-norm there is no such damping.** The stream is renormalized after every addition, so every sublayer's contribution is of the same order as the stream itself, at every depth. Xiong et al. (2020) make this precise at initialization, under simplifying assumptions: the gradient of the loss with respect to the last layer's MLP weights has norm of order $d\sqrt{\ln d}$ in post-norm, independent of depth, and of order $d\sqrt{\ln d/L}$ in pre-norm. Large gradients in the layers nearest the output are why the original Transformer could only be trained with a small learning rate reached through a long warmup; with pre-norm the same learning rate can be used from much earlier, deeper models train, and the result is less sensitive to the schedule.
+
+Two consequences of pre-norm are worth remembering. First, the stream itself is never normalized, so a **final normalization** before the unembedding is required --- it is the $\mathrm{LN}_f$ of Week 2. Second, the identity path from input to output is clean, which is what made the residual-stream reading of Week 2 (each sublayer *adds* to a running sum) exact rather than approximate.
+
+*Remark.* Pre-norm is not the end of the story. Because late layers contribute less and less, very deep pre-norm models use their depth inefficiently, and some recent models normalize both the input and the output of each sublayer (Gemma 2 and 3 do), or normalize queries and keys before the dot product ("QK-norm"). These are variations on the recipe, not departures from it.
+
+## RMSNorm
+
+**Definition.** Root-mean-square normalization (Zhang and Sennrich, 2019) rescales a vector by its root mean square and does nothing else: $$\mathrm{RMSNorm}(h) \;=\; \gamma\odot\frac{h}{\mathrm{RMS}(h)},\qquad \mathrm{RMS}(h) = \sqrt{\frac1d\sum_{i=1}^{d}h_i^2 + \epsilon}\,,$$ with a learned gain $\gamma\in\mathbb{R}^d$. Compared with layer normalization, the mean is not subtracted and there is no bias $\beta$.
+
+**Relation with LayerNorm.** Let $C = I - \tfrac1d\mathbf{1}\mathbf{1}^{\top}$ be the centering matrix, the orthogonal projection onto the hyperplane $\mathbf{1}^{\perp} = \{x : \sum_i x_i = 0\}$. The standard deviation of $h$ is the RMS of $Ch$, so, with $\gamma = \mathbf{1}$ and $\beta = 0$, $$\mathrm{LN}(h) \;=\; \mathrm{RMSNorm}(Ch).$$ Layer normalization is RMSNorm preceded by a fixed linear projection. Geometrically (Appendix A.1): RMSNorm maps $\mathbb{R}^d\setminus\{0\}$ onto the sphere of radius $\sqrt d$, removing one degree of freedom, the scale; LayerNorm maps onto the intersection of that sphere with the hyperplane $\mathbf{1}^{\perp}$, removing two, the scale and the mean.
+
+**What is kept, what is lost.** Everything Week 2 used normalization for depends on the *scale* invariance: $\mathrm{RMSNorm}(\alpha h) = \mathrm{RMSNorm}(h)$ for $\alpha>0$, and the Jacobian is $$\frac{\partial}{\partial h}\Big(\frac{h}{\mathrm{RMS}(h)}\Big) \;=\; \frac{1}{\mathrm{RMS}(h)}\Big(I - \tfrac1d\,\hat h\hat h^{\top}\Big),\qquad \hat h = \frac{h}{\mathrm{RMS}(h)},$$ which has the same $1/\text{scale}$ self-stabilization as LayerNorm's (Appendix A.1; compare Appendix A.4 of Week 2). What is lost is the invariance to adding a constant to all coordinates, $h\mapsto h + c\mathbf{1}$. The hypothesis of the RMSNorm paper is that this invariance contributes nothing, and nothing observed since contradicts it. One can even argue that it costs something: in a LayerNorm model no sublayer can read the component of the stream along $\mathbf{1}$, so one of the $d$ directions of the stream is unusable.
+
+**Why bother.** The saving in parameters is $d$ per normalization, negligible. The saving in floating-point operations is also negligible: normalization is $O(d)$ per token against $O(d^2)$ for the matrix products. The saving that matters is in *time*, which is not proportional to FLOPs. A matrix product does a great deal of arithmetic per byte moved; a normalization does almost none, so its cost is the cost of reading and writing the activations, and it is bound by memory bandwidth. One profile of BERT training (Ivanov et al., 2021) attributes 0.17% of the FLOPs but about a quarter of the runtime to normalization. RMSNorm makes one pass over the vector instead of two, and its authors report running-time reductions between 7% and 64% depending on the model. This is the first instance of a theme of Week 4: **FLOPs count arithmetic; time is often spent moving memory.**
+
+## SwiGLU
+
+**Definition.** The MLP of Week 2 was $W_2\,\sigma(W_1h)$ with $W_1\in\mathbb{R}^{4d\times d}$. The gated variant (Shazeer, 2020, building on the gated linear units of Dauphin et al., 2017) uses three matrices, $$\mathrm{MLP}_{\text{SwiGLU}}(h) \;=\; W_d\,\Big[\mathrm{SiLU}(W_g h)\odot(W_u h)\Big],\qquad W_g, W_u\in\mathbb{R}^{m\times d},\quad W_d\in\mathbb{R}^{d\times m},$$ where $\mathrm{SiLU}(x) = x\,\sigma(x)$ with $\sigma$ the logistic function (also called Swish), and $\odot$ is the elementwise product. The hidden vector is the product of two linear images of the input: an activated one (the **gate**) and a plain one.
+
+**Keeping the budget.** Three matrices of size $m\times d$ cost $3dm$ parameters. To match the $8d^2$ of the two-matrix MLP with $m = 4d$, set $$3dm = 8d^2 \;\Longrightarrow\; m = \tfrac{8}{3}d = \tfrac23\cdot 4d .$$ This is the origin of the odd widths found in configuration files. Llama rounds $\tfrac83 d$ up to a multiple of 256: for $d = 4096$, $\tfrac83 d = 10922.7\to 11008$ (Llama 2 7B). Llama 3 8B deliberately uses a wider MLP, $m = 14336 = 3.5d$. The FLOP count per token, $2\cdot 3dm$, is unchanged at equal parameters, so the accounting of Week 2 --- two thirds of the block's parameters and FLOPs in the MLP --- survives.
+
+**What changes.** Two things, of very different importance. The activation changes from GELU, $x\Phi(x)$, to SiLU, $x\sigma(x)$; the two functions have nearly the same graph, and this change is cosmetic. The structural change is the **multiplication**. In the key--value reading of Week 2 (Section 3.3), with $\kappa_j$, $u_j$ the rows of $W_g$, $W_u$ and $\nu_j$ the columns of $W_d$, $$\mathrm{MLP}_{\text{SwiGLU}}(h) \;=\; \sum_{j=1}^{m}\underbrace{\mathrm{SiLU}(\kappa_j^{\top}h)}_{\text{does the key match?}}\;\underbrace{(u_j^{\top}h)}_{\text{how much?}}\;\nu_j .$$ In the GELU MLP the coefficient of each value $\nu_j$ is a function of *one* projection of the input, $\kappa_j^{\top}h$: a ridge function. Here it is a function of *two*. Where the gate is in its linear regime the unit computes $(\kappa_j^{\top}h)(u_j^{\top}h)$, a rank-one quadratic form in $h$, which a ReLU-type network can only approximate with many units. Each unit is more expressive; there are two thirds as many of them.
+
+**How much it buys.** Little, and consistently. In Shazeer's experiments the gated variants improve the pretraining loss and the downstream scores of T5 by small margins at equal parameters and equal compute, and later large-scale ablations have agreed. The paper is honest about the state of the theory: it gives no explanation for the improvement and, in its closing sentence, attributes the success of these architectures "as all else, to divine benevolence". The gated MLP is in the recipe because a small gain that costs nothing accumulates over a training run of trillions of tokens, not because anyone can derive it.
+
+## Rotary position embeddings
+
+Week 2 (Section 2.7) ended its discussion of position with an observation and a promise. The observation: for sinusoidal encodings the shift $t\mapsto t+k$ acts as a rotation that does not depend on $t$, but the property is diluted because positions are *added* to the embeddings and then mixed with content by $W_Q$ and $W_K$. The promise: RoPE applies the rotation to the queries and keys themselves, so that the score depends on $t-s$ exactly. Here is the construction.
+
+**Definition.** Let $d_k$ be even. Fix frequencies $$\omega_i = \theta^{-2i/d_k},\qquad i = 0,1,\dots,\tfrac{d_k}{2}-1,$$ with base $\theta = 10000$ in the original proposal (Su et al., 2021), and for each position $t$ let $$R_t \;=\; \mathrm{blockdiag}\big(R(t\omega_0),\,R(t\omega_1),\,\dots,\,R(t\omega_{d_k/2-1})\big)\in\mathbb{R}^{d_k\times d_k},$$ the matrix that rotates the $i$-th pair of coordinates by the angle $t\omega_i$. RoPE replaces the query and the key of each head, in every layer, by $$\tilde q_t = R_t\,q_t,\qquad \tilde k_s = R_s\,k_s,$$ and computes the scores $\tilde q_t^{\top}\tilde k_s/\sqrt{d_k}$ as before. Values are not rotated. Nothing is added to the embeddings; the positional table $P$ disappears.
+
+::: {.statement}
+**Proposition (RoPE is relative).** For all $q,k\in\mathbb{R}^{d_k}$ and all positions $t,s$:
+
+1. $\|R_tq\| = \|q\|$;
+2. $(R_tq)^{\top}(R_sk) = q^{\top}R_{s-t}\,k$. In particular the score depends on the positions only through the offset $t-s$, and for $s = t$ it is the plain dot product $q^{\top}k$;
+3. writing the $i$-th pair of a vector as a complex number, $q^{(i)} = q_{2i}+\mathrm{i}\,q_{2i+1}$, $$(R_tq)^{\top}(R_sk) \;=\; \sum_{i=0}^{d_k/2-1}\big|q^{(i)}\big|\,\big|k^{(i)}\big|\,\cos\!\big(\omega_i(t-s)+\varphi_i\big),\qquad \varphi_i = \arg q^{(i)}-\arg k^{(i)} .$$
+:::
+
+::: {.argument}
+*Proof.* Each $R(\phi)$ is orthogonal and $R(\phi)R(\psi) = R(\phi+\psi)$, so $R_t$ is orthogonal and $R_t^{\top}R_s = R_{-t}R_s = R_{s-t}$; this gives 1 and 2. For 3, the pair $i$ of $R_tq$ is $q^{(i)}e^{\mathrm{i}\omega_it}$, and the dot product of two vectors of $\mathbb{R}^2$ written as complex numbers $a,b$ is $\mathrm{Re}(a\bar b)$; hence the pair contributes $\mathrm{Re}\big(q^{(i)}\overline{k^{(i)}}\,e^{\mathrm{i}\omega_i(t-s)}\big) = |q^{(i)}||k^{(i)}|\cos(\omega_i(t-s)+\varphi_i)$. $\square$
+:::
+
+**Reading the proposition.** Item 3 is the most useful description of what a head can do with position. As a function of the offset $\Delta = t-s$, the score is a **trigonometric polynomial** with $d_k/2$ fixed frequencies, whose amplitudes and phases are set by the content of the query and of the key. Two extreme uses:
+
+- *A positional head.* To attend to the previous token ($\Delta = 1$) whatever its content, put the energy of $q$ and $k$ in the high-frequency pairs, with phases $\varphi_i = -\omega_i$: every cosine then peaks at $\Delta = 1$, and the sum falls off quickly away from it.
+- *A content head.* To attend by content whatever the distance, put the energy in the low-frequency pairs. For the lowest frequencies $\omega_i\Delta\approx 0$ over the whole context, the rotation is almost the identity, and the score is almost $q^{\top}k$.
+
+The frequency spectrum thus splits the dimensions of a head into channels that see position sharply and channels that hardly see it, and trained models do use them in this way (Barbero et al., 2025, find positional patterns carried by the highest frequencies and semantic matching by the lowest).
+
+**Why rotations.** The construction looks like one choice among many. It is not. Suppose positions act on queries and keys through *some* linear maps $U_t$, and require only that the score depend on the offset: $(U_tq)^{\top}(U_sk) = q^{\top}G(s-t)\,k$ for all $q,k$, normalized so that at equal positions the score is the plain dot product, $G(0) = I$. Then (Appendix A.2) $U_t = U_0R^t$ for a single orthogonal matrix $R$, and every orthogonal matrix is, in a suitable orthonormal basis, a block-diagonal matrix of plane rotations (and signs). The change of basis and $U_0$ are absorbed by $W_Q$ and $W_K$. **Rotating pairs of coordinates is the general solution; the only freedom is the choice of the angles**, and RoPE takes the geometric progression of the sinusoidal encodings.
+
+**What RoPE costs and what it gives.**
+
+- *No parameters.* The table $P\in\mathbb{R}^{n_{\max}\times d}$ is gone, and with it the hard limit $n\le n_{\max}$ in the code.
+- *Relative offsets do not have to be learned.* With a learned table, "one position back" is a different pair of rows for every $t$, and the model must discover from data that all these pairs mean the same thing. With RoPE the equivalence holds by construction (Proposition, item 2). This is a statement about sample efficiency, and Lab 3 measures it on a corpus small enough for it to matter.
+- *Applied at every layer.* Position is injected where it is used, in the scores, and not carried by the residual stream; the stream holds content only.
+- *Absolute position is not available from RoPE.* The scores are invariant to shifting the whole sequence. As in Week 2 (remark after Section 2.7), the causal mask restores what is needed: position $t$ can count its keys.
+
+**Length: runs at any length, does not work at any length.** Nothing in the code prevents evaluating a RoPE model at $n$ larger than its training context. But consider the wavelengths $2\pi/\omega_i$: they range from $2\pi\approx 6$ tokens ($i = 0$) to $2\pi\theta^{1-2/d_k}$, about 54,000 tokens for $\theta = 10^4$ and $d_k = 128$. The low-frequency pairs complete only a small fraction of a turn inside the training context, so at longer offsets they reach angles that never occurred in training, and the model's behaviour there is not constrained by anything it has seen. In practice quality degrades beyond the training length, sometimes sharply; Lab 3 looks at this. The remedies all act on the frequencies: train with a larger base (Llama 3 uses $\theta = 500{,}000$, following Xiong et al., 2023), or rescale the frequencies when extending a trained model to a longer context --- position interpolation (Chen et al., 2023), YaRN (Peng et al., 2023) --- usually followed by a short fine-tuning.
+
+**The alternatives, for reference.**
+
+| Scheme | Where it acts | Parameters | Relative? | Length limit | Used by |
+|:--|:--|:--|:-:|:--|:--|
+| Learned absolute | added to input | $n_{\max}d$ | no | hard ($n_{\max}$) | GPT-2, BERT |
+| Sinusoidal | added to input | 0 | approximately | soft | original Transformer |
+| Relative bias (Shaw et al.; T5) | added to scores | a few per head | yes | bucketed | T5 |
+| ALiBi (Press et al., 2022) | $-\mu_h\lvert t-s\rvert$ added to scores | 0 | yes | soft, extrapolates well | few |
+| RoPE | rotates $q,k$ in every layer | 0 | yes | soft | nearly all since 2023 |
+
+## Grouped-query attention
+
+The four substitutions so far concern training. This one concerns **inference**, and to see why it exists one has to recall the KV cache (Week 2, Section 3.7): when generating, the keys and values of past positions are stored, and each new token performs one query against them. Per sequence, the cache holds, for each layer, each head and each past position, one key and one value of dimension $d_k$: $$\text{KV cache} \;=\; 2\cdot L\cdot n\cdot h\cdot d_k \;=\; 2Lnd\ \text{numbers}.$$ For a model with $L = 32$ and $d = 4096$ in 16-bit floats that is 512 KiB **per token**, 4 GiB for a context of 8192 tokens, per sequence being served. The weights of the model are shared by all the sequences in a batch; the cache is not. On a serving GPU the cache, not the model, decides how many requests fit. And generation is bound by memory traffic in the same way normalization was: each new token reads the entire cache and does very little arithmetic per byte.
+
+**Definition.** Multi-query attention (Shazeer, 2019) keeps $h$ query heads but uses a *single* key head and a single value head, shared by all of them; the cache shrinks by a factor $h$, and quality drops measurably. **Grouped-query attention** (Ainslie et al., 2023) interpolates: $h_{kv}$ key--value heads, with $h_{kv}$ dividing $h$, each shared by a group of $h/h_{kv}$ consecutive query heads. Query head $j$ reads key--value head $\lfloor j/(h/h_{kv})\rfloor$: $$W_Q\in\mathbb{R}^{d\times hd_k},\qquad W_K, W_V\in\mathbb{R}^{d\times h_{kv}d_k},\qquad \mathrm{head}_j = \mathrm{Attention}\big(Q^{(j)},\,K^{(\lfloor j h_{kv}/h\rfloor)},\,V^{(\lfloor j h_{kv}/h\rfloor)}\big).$$ $h_{kv} = h$ is multi-head attention; $h_{kv} = 1$ is multi-query attention. There are still $h$ distinct attention patterns, because the queries differ; what is shared is the set of keys they are matched against and the values they retrieve.
+
+**What it saves.** The cache becomes $2\cdot L\cdot n\cdot h_{kv}\cdot d_k$ numbers, smaller by the factor $h/h_{kv}$. Llama 3 8B has $h = 32$, $h_{kv} = 8$, $d_k = 128$: 128 KiB per token instead of 512, 1 GiB instead of 4 for 8192 tokens. Ainslie et al. report that an intermediate number of groups keeps quality close to multi-head attention at a speed close to multi-query attention, and every size of Llama 3 uses $h_{kv} = 8$.
+
+**What it does not save.** The attention *FLOPs* are unchanged: there are still $h$ score matrices of size $n\times n$. The parameter count drops a little, since $W_K$ and $W_V$ shrink from $d\times d$ to $d\times h_{kv}d_k$ --- for Llama 3 8B, 25 million per layer out of 218 --- but that is a side effect. GQA is an inference-memory optimization that happens to be free at training time.
+
+*Remark.* GQA is the simplest of a family of ways to compress the cache. DeepSeek's models use *multi-head latent attention*, which stores one low-dimensional latent per token and position and reconstructs keys and values from it; serving systems also quantize the cache. The arithmetic of this section is the baseline all of them are compared against, and Week 10 returns to it.
+
+## The assembled block
+
+Two smaller changes complete the recipe. **No biases** anywhere, in linear layers or normalizations: with a normalization in front of every sublayer they are redundant, and removing them simplifies quantization and the code. **No dropout**: a model trained for a single pass over more tokens than it can memorize does not overfit, and dropout only slows it down. (Lab 3 is the opposite regime --- 11 million parameters, 400 thousand tokens --- and there dropout is necessary.) Weight tying follows the rule of Week 2: small models tie, large ones do not.
+
+The block is $$\begin{aligned} H &\leftarrow H + \mathrm{GQA}_{\text{RoPE}}\big(\mathrm{RMSNorm}_1(H)\big),\\ H &\leftarrow H + \mathrm{MLP}_{\text{SwiGLU}}\big(\mathrm{RMSNorm}_2(H)\big), \end{aligned}$$ and the model is: token embedding (no positions), $L$ blocks, a final RMSNorm, the unembedding. Counting weights, $$N \;=\; L\Big(\underbrace{2d^2}_{W_Q,\,W_O} + \underbrace{2d\,h_{kv}d_k}_{W_K,\,W_V} + \underbrace{3dm}_{\text{SwiGLU}} + \underbrace{2d}_{\text{gains}}\Big) \;+\; d \;+\; cVd,$$ with $c = 1$ for tied embeddings and $c = 2$ for untied. With $h_{kv} = h$ and $m = \tfrac83d$ the bracket is $12d^2$ again, as in Week 2.
+
+| | GPT-2 small | Llama 2 7B | Llama 3 8B | Llama 3 70B |
+|:--|--:|--:|--:|--:|
+| $d$ | 768 | 4096 | 4096 | 8192 |
+| $L$ | 12 | 32 | 32 | 80 |
+| $h$ / $h_{kv}$ | 12 / 12 | 32 / 32 | 32 / 8 | 64 / 8 |
+| $d_k$ | 64 | 128 | 128 | 128 |
+| $m$ | 3072 | 11008 | 14336 | 28672 |
+| $V$ | 50,257 | 32,000 | 128,256 | 128,256 |
+| training context | 1024 | 4096 | 8192 | 8192 |
+| RoPE base $\theta$ | --- | 10,000 | 500,000 | 500,000 |
+| embeddings | tied | untied | untied | untied |
+| $N$ from the formula | 124M | 6.74B | 8.03B | 70.6B |
+
+For Llama 3 8B the formula gives $32\cdot(33{,}554{,}432 + 8{,}388{,}608 + 176{,}160{,}768 + 8192) + 4096 + 2\cdot 525{,}336{,}576 = 8{,}030{,}261{,}248$, which is the number of parameters in the released checkpoint, to the last unit. The reference code of Appendix B.3 reproduces it.
+
+## Does any of it matter?
+
+It is worth being honest about the size of these effects. A systematic study of several dozen proposed modifications to the Transformer (Narang et al., 2021) found that most did not improve results once moved to a different codebase or task; among the survivors were, precisely, small changes to normalization and activation of the kind described here. No piece of the recipe changes the loss by much. RoPE is the one with the clearest effect on what the model can do, through relative positions and context length; RMSNorm and GQA do not aim at quality at all.
+
+Why, then, did the field converge? Partly because small gains that cost nothing are worth taking at scale. And partly for a reason that is not about the loss: a **standard block is a public good**. Because nearly every model has the same block, one fused attention kernel, one quantization toolchain, one serving engine and one set of known-good hyperparameters work for all of them. The cost of deviating is losing that infrastructure, so deviations must pay for themselves several times over. As of 2026 the variations in circulation are of the kind mentioned in the remarks above --- extra normalizations, compressed caches, attention restricted to a local window in some layers --- and there is one structural change that has become nearly universal in large models, which is the subject of Section 3.2: the MLP is no longer dense.
+
+# The three families
+
+## One block, three masks
+
+Everything so far concerned the decoder-only model, trained to predict the next token under a causal mask. The Transformer block does not care: the mask and the training objective are choices made *outside* it, and the three classical choices define the three families.
+
+| | Encoder-only | Decoder-only | Encoder--decoder |
+|:--|:--|:--|:--|
+| Attention mask | none: every position sees every other | causal: $t$ sees $s\le t$ | none in the encoder; causal in the decoder; decoder also attends to the encoder output |
+| Training objective | masked language modeling | next-token prediction | next-token prediction of the output, given a (possibly corrupted) input |
+| Models | $p(x_t\mid x_{\ne t})$ at masked positions | $p(x) = \prod_t p(x_t\mid x_{<t})$ | $p(y\mid x) = \prod_t p(y_t\mid y_{<t},x)$ |
+| A distribution over sequences? | no | yes | yes, over outputs |
+| Produces | a vector per token | text | text |
+| Examples | BERT, RoBERTa, ModernBERT | GPT, Llama and nearly all LLMs | original Transformer, T5, BART, Whisper |
+
+The attention formula of Week 2, $\mathrm{softmax}(QK^{\top}/\sqrt{d_k}+M)V$, covers the three attention types with different choices of $M$ and of where $Q$, $K$, $V$ come from: **bidirectional** self-attention has $M = 0$; **causal** self-attention has $M_{ts} = -\infty$ for $s>t$; **cross-attention** takes $Q$ from one sequence (the decoder's) and $K$, $V$ from another (the encoder's output), with $M = 0$ and a rectangular score matrix.
+
+## Encoders and masked language modeling
+
+**The objective.** An encoder computes, for each position, a vector that depends on the *whole* sequence. It cannot be trained to predict the next token --- with no mask, the next token is visible. BERT (Devlin et al., 2019) hides the targets instead. Choose a random subset $\mathcal{M}$ of the positions (15% in BERT), corrupt the input there, and train the model to recover the original tokens: $$\mathcal{L}_{\text{MLM}} \;=\; -\,\mathbb{E}_{\mathcal{M}}\sum_{t\in\mathcal{M}}\log p_\theta\big(x_t\mid \tilde x\big),$$ where $\tilde x$ is the corrupted sequence. In BERT, of the chosen positions 80% are replaced by a special `[MASK]` token, 10% by a random token and 10% are left unchanged, so that the model cannot rely on `[MASK]` marking exactly the positions to predict and must maintain a good representation of every token.
+
+**What it is good for.** The output $h^{(L)}_t$ at each position is a contextual embedding that has seen both the left and the right context, which is strictly more information than a causal model has at the same position. For tasks whose input is fully available --- classification, extraction of entities, retrieval, reranking --- that is the right inductive bias, and a 150-million-parameter encoder is often as accurate as a decoder a hundred times larger, at a small fraction of the cost. This is the subject of Week 6.
+
+**What it is not.** Masked language modeling does not define a probability distribution over sequences. The model learns conditionals $p_\theta(x_t\mid x_{\ne t})$, and a family of conditionals need not be the conditionals of any joint distribution (Exercise 6). There is no factorization to sample from, which is why an encoder does not generate text. Two more costs: only the masked 15% of the positions produce a training signal per pass, against 100% for a causal model; and the `[MASK]` token never appears at inference, a mismatch between training and use.
+
+*Remark (masked diffusion).* The limitation is in the fixed masking rate, not in masking. If the rate is itself random, $r\sim\mathrm{Uniform}(0,1)$, and the loss at rate $r$ is weighted by $1/r$, then the resulting objective, $$\mathbb{E}_{r}\;\frac1r\;\mathbb{E}_{\mathcal{M}\sim\mathrm{Bernoulli}(r)}\sum_{t\in\mathcal{M}}-\log p_\theta(x_t\mid\tilde x),$$ is an upper bound on $-\log p_\theta(x)$ for a genuine generative model, which generates by starting from a fully masked sequence and unmasking a few positions at a time (Sahoo et al., 2024; Shi et al., 2024). These *masked diffusion* language models are the bidirectional family's route to generation; they produce many tokens per network evaluation, and they are an active research direction rather than part of the recipe.
+
+**Encoders did not stop in 2019.** ModernBERT (Warner et al., 2024) is the Llama recipe applied to an encoder: pre-norm, RoPE, a gated MLP, no biases, a context of 8192 tokens, and attention that alternates between global layers and layers restricted to a local window, which removes most of the $n^2$ cost. The block of Section 1 is not specific to decoders.
+
+## Encoder--decoder
+
+The original Transformer was built for translation and has two stacks. The **encoder** reads the source sentence with bidirectional attention. The **decoder** generates the target autoregressively, and each of its blocks has three sublayers instead of two: causal self-attention over the target produced so far, **cross-attention** to the encoder's output, and the MLP: $$\mathrm{CrossAttn}(H^{\text{dec}}, H^{\text{enc}}) = \mathrm{softmax}\!\Big(\frac{(H^{\text{dec}}W_Q)(H^{\text{enc}}W_K)^{\top}}{\sqrt{d_k}}\Big)\,H^{\text{enc}}W_V .$$ The model defines $p(y\mid x) = \prod_t p(y_t\mid y_{<t},x)$; the input is seen in full by every output position.
+
+Pretraining such a model needs pairs. T5 (Raffel et al., 2020) manufactures them from raw text by **span corruption**: remove random spans of the input, replace each by a sentinel token, and ask the decoder for the removed spans. BART (Lewis et al., 2020) uses a similar denoising objective. T5 also cast every task as text-to-text, which was the conceptual step that decoder-only models then took over.
+
+Today the encoder--decoder survives where input and output are different in kind or in language --- speech recognition (Whisper), dedicated translation models --- and is otherwise rare. No lab of this course uses it.
+
+## Why the decoder-only model won
+
+A decoder-only model can do what an encoder--decoder does: concatenate input and output, $[x;y]$, and the model's prediction of $y$ given the prefix $x$ is a conditional distribution $p(y\mid x)$. The two differ in one respect only --- in the decoder-only model the input is read causally --- and one can even remove that difference with a mask that is bidirectional on the $x$ block and causal on the $y$ block (a "prefix LM"): $$M_{\text{prefix}} = \begin{pmatrix} 0 & -\infty\\ 0 & M_{\text{causal}}\end{pmatrix},$$ which is an encoder--decoder with shared weights. **The three families are three masks.** The reasons the causal one prevailed are mostly about scale and uniformity, not about the mask being better at any one task:
+
+1. *One objective for everything.* Any task is a continuation. There is nothing to design per task --- no corruption scheme, no output head --- and the same model does tasks nobody trained it for, by conditioning on a prompt (in-context learning, Week 11).
+2. *Every token is a training signal.* One forward pass yields $n$ predictions, against $0.15n$ for masked language modeling.
+3. *A proper likelihood.* The loss is the cross-entropy of Week 1, comparable across models in bits per byte; samples come from the model that was trained.
+4. *The cache.* With a causal mask the representation of a prefix never changes when text is appended, so prompts can be processed once and reused (Week 2, Section 2.4; Week 10). A bidirectional encoder must be rerun whenever its input changes.
+5. *One stack.* A single homogeneous stack is simpler to scale, to optimize and to serve than two coupled ones.
+
+What is given up is real: a causal model reads its input with one hand tied, and for pure representation tasks encoders of equal size are better. Week 6 returns to the trade-off, and to the methods that turn decoders into encoders for embedding.
+
+# Beyond the dense block
+
+## The costs to escape
+
+Week 2 computed, per layer and per sequence of $n$ tokens, $$\text{FLOPs} \;\approx\; \underbrace{24\,n\,d^2}_{\text{projections and MLP}} \;+\; \underbrace{4\,n^2\,d}_{\text{attention scores}},$$ and at inference a cache of $2Lnh_{kv}d_k$ numbers. Two structural facts stand behind these terms. First, the model is **dense**: every parameter takes part in the computation of every token, so the cost per token is proportional to the size of the model --- two FLOPs per parameter. Second, attention keeps **everything**: the state that summarizes a prefix of length $n$ has size proportional to $n$, and each new token consults all of it. This section surveys the three ideas that give up one or the other. The treatment is an overview: one definition, one proposition and one honest assessment each.
+
+## Mixture of experts
+
+**The idea.** Two thirds of the parameters of a block are in its MLP, which Week 2 read as a key--value memory. A memory need not be consulted in full for every token. Replace the MLP of each block by $E$ independent MLPs, the **experts**, of which each token uses only $k\ll E$, chosen by a small **router**: $$g = W_r\,h\in\mathbb{R}^{E},\qquad \mathcal{T} = \text{indices of the } k \text{ largest entries of } g,\qquad \mathrm{MoE}(h) = \sum_{e\in\mathcal{T}}\frac{e^{g_e}}{\sum_{e'\in\mathcal{T}}e^{g_{e'}}}\;\mathrm{MLP}_e(h).$$ The router is one linear layer, $W_r\in\mathbb{R}^{E\times d}$. Attention is left untouched. (The idea is from Jacobs et al., 1991; sparse top-$k$ routing in deep networks is due to Shazeer et al., 2017.)
+
+**The accounting.** The model now has two sizes. Its **total** parameter count includes all $E$ experts in every layer and determines the memory needed to hold it. Its **active** parameter count includes only $k$ experts per layer and determines the FLOPs per token, since the two-FLOPs-per-parameter rule applies to the parameters actually used: $$N_{\text{total}}\approx L\,(N_{\text{attn}} + E\,N_{\text{MLP}}),\qquad N_{\text{active}}\approx L\,(N_{\text{attn}} + k\,N_{\text{MLP}}),\qquad \text{FLOPs per token}\approx 2N_{\text{active}} .$$
+
+| Model | Experts per layer | Active per token | $N_{\text{total}}$ | $N_{\text{active}}$ |
+|:--|:-:|:-:|--:|--:|
+| Mixtral 8x7B (2023) | 8 | 2 | 46.7B | 12.9B |
+| DeepSeek-V3 (2024) | 256 + 1 shared | 8 + 1 | 671B | 37B |
+| gpt-oss-120b (2025) | 128 | 4 | 117B | 5.1B |
+
+Mixtral is a Llama-style block with $d = 4096$, $m = 14336$, $h_{kv} = 8$ in which each MLP became eight; its two numbers follow from the formulas of Section 1.7 (Exercise 4). The trend since has been towards many small experts and a low active fraction --- a few per cent of the total --- and by 2026 nearly every large open-weight model is a mixture of experts.
+
+**What is gained.** Empirically, at a fixed *active* size --- that is, at a fixed compute cost per token, in training and in inference --- a mixture of experts reaches a lower loss than the dense model, and gets closer to a dense model of its *total* size as training data grows. In the language of Week 5: more capacity to store what the data contains, at the FLOP budget of a small model.
+
+**What is paid.**
+
+- *Memory.* All $N_{\text{total}}$ parameters must be loaded, although few are used per token. A mixture of experts trades memory for compute: it is the right trade for a provider whose cost is GPU time, and often the wrong one for a laptop whose constraint is RAM.
+- *Routing is discrete.* The top-$k$ selection is not differentiable. Gradients flow through the experts that were selected and through their gate weights; an expert that is not selected receives no gradient and cannot signal that it should have been. Left alone, routing collapses onto a few experts that get better because they are chosen and are chosen because they are better.
+- *Load balancing.* The standard countermeasure is an auxiliary loss that penalizes uneven use of the experts, or an equivalent correction applied to the router's scores. It is a second objective competing with the first, and tuning it is a large part of making these models train.
+- *Uneven batches.* In a batch, experts receive different numbers of tokens, which complicates efficient implementation; and the output for one sequence can depend on which others shared its batch if expert capacity is capped.
+
+**What the experts are not.** The name suggests specialists in topics. Analyses of trained models do not find that: routing in Mixtral, for instance, shows no clear assignment of experts to subject areas, and correlates instead with surface properties --- the token itself, its position, syntactic context --- with consecutive tokens often sent to the same expert. An expert is a slice of a large key--value memory, selected by a learned hash of the residual stream; no more should be read into the word.
+
+## Linear attention
+
+**The idea.** Write causal attention as a ratio of two sums over the past, with the kernel $\kappa(q,k) = \exp(q^{\top}k/\sqrt{d_k})$: $$y_t \;=\; \frac{\sum_{s\le t}\kappa(q_t,k_s)\,v_s}{\sum_{s\le t}\kappa(q_t,k_s)} .$$ The quadratic cost comes from evaluating $\kappa$ on all pairs. Suppose the kernel is replaced by one that **factorizes** through a feature map $\phi:\mathbb{R}^{d_k}\to\mathbb{R}^{r}$, $\kappa(q,k) = \phi(q)^{\top}\phi(k)$. Then the query can be pulled out of both sums (Katharopoulos et al., 2020): $$y_t \;=\; \frac{S_t^{\top}\phi(q_t)}{z_t^{\top}\phi(q_t)},\qquad S_t = \sum_{s\le t}\phi(k_s)\,v_s^{\top}\in\mathbb{R}^{r\times d_v},\qquad z_t = \sum_{s\le t}\phi(k_s)\in\mathbb{R}^{r},$$ and the two sums obey a recurrence, $$S_t = S_{t-1} + \phi(k_t)\,v_t^{\top},\qquad z_t = z_{t-1} + \phi(k_t).$$ The cost is $O(n\,r\,d_v)$, linear in $n$. And the layer is a **recurrent network**: its state $(S_t,z_t)$ has a fixed size, each token updates it by a rank-one term and reads from it by one matrix--vector product. At inference there is no cache that grows with the context.
+
+Feature maps that have been used: a simple positive nonlinearity such as $\phi(x) = \mathrm{elu}(x)+1$; or random features chosen so that $\phi(q)^{\top}\phi(k)$ is an unbiased estimate of the softmax kernel itself (the Performer of Choromanski et al., 2021; Appendix A.4).
+
+**What is given up.** The state $S_t$ is an associative memory with $r$ slots, and that is a hard limit.
+
+::: {.statement}
+**Proposition (retrieval capacity).** Consider $n$ stored pairs $(k_s,v_s)$, and call an item *exactly retrievable* if some query returns its value, $y = v_s$, whatever the values are.
+
+1. With linear attention and a feature map into $\mathbb{R}^r$, at most $r$ of the $n$ items are exactly retrievable.
+2. With softmax attention, if the keys are distinct and have equal norms, every item is retrievable to arbitrary precision, for every $n$.
+:::
+
+::: {.argument}
+*Proof.* (1) The output for a query $q$ is $\sum_s c_s(q)\,v_s$ with coefficient vector $c(q)\in\mathbb{R}^n$ proportional to $\Phi_K\,\phi(q)$, where $\Phi_K\in\mathbb{R}^{n\times r}$ has rows $\phi(k_s)^{\top}$. Retrieving item $s$ for arbitrary values requires $c(q)$ proportional to the basis vector $e_s$. The vectors $c(q)$ lie in the column space of $\Phi_K$, of dimension at most $r$, which contains at most $r$ of the linearly independent vectors $e_1,\dots,e_n$. (2) Take $q = \beta k_s$. By the Cauchy--Schwarz inequality $k_s^{\top}k_{s'} < \|k_s\|^2$ for $s'\ne s$ when the norms are equal and the keys distinct, so as $\beta\to\infty$ the softmax weight of item $s$ tends to 1. $\square$
+:::
+
+The proposition isolates what the exponential in the softmax buys: the ability to concentrate on *one* key among arbitrarily many, with a memory that grows with the context. A factorized kernel has a memory of fixed size $r\times d_v$, and when the context holds more than $r$ things worth distinguishing they interfere. That is the same defect, in a milder form, as the fixed window of the $n$-gram and the fixed hidden vector of the recurrent network.
+
+**Assessment.** Linear attention did not replace softmax attention in language models, for two reasons. The capacity limit shows up exactly in the tasks that distinguish Transformers --- retrieving and copying specific content from the context. And the problem it solved was less pressing than it seemed: for contexts below the crossover $n\approx 6d$ the quadratic term is not the dominant cost (Week 2, Section 2.8), and FlashAttention removed the quadratic *memory* without any approximation. The idea survives in two forms: as a component of efficient models for very long inputs, and --- reinterpreted as a recurrence with a matrix-valued state --- as one half of the next subsection.
+
+## State-space models
+
+**The idea.** Start from the other end: not from attention made cheaper, but from recurrence made trainable. A (linear, time-invariant) **state-space model** is a controlled linear system, $$\dot h(\tau) = A\,h(\tau) + B\,x(\tau),\qquad y(\tau) = C\,h(\tau),$$ with state $h\in\mathbb{R}^{N}$, driven by the input signal $x$ and observed through $y$. Sampling with step $\Delta$ and holding the input constant on each interval gives an exact discrete recurrence (Appendix A.5): $$h_t = \bar A\,h_{t-1} + \bar B\,x_t,\qquad y_t = C\,h_t,\qquad \bar A = e^{\Delta A},\quad \bar B = A^{-1}\big(e^{\Delta A}-I\big)B .$$ Unrolled, $y_t = \sum_{s\le t} C\bar A^{\,t-s}\bar B\,x_s$: the output is a **convolution** of the input with the kernel $j\mapsto C\bar A^{\,j}\bar B$. That is the key to training: a convolution can be computed for all positions in parallel, with no sequential dependence, even though the same model at inference is a recurrence with a state of fixed size. The S4 model (Gu, Goel and Ré, 2022) is this, with a matrix $A$ structured so that the state retains a long history, and it was the first recurrent architecture to handle dependencies over tens of thousands of steps.
+
+**Selectivity.** A time-invariant linear system treats every input alike: it cannot decide that one token is worth remembering and the next is not. That is fatal for language. **Mamba** (Gu and Dao, 2023) makes the parameters of the recurrence functions of the current input: $$h_t = \bar A_t\,h_{t-1} + \bar B_t\,x_t,\qquad y_t = C_t\,h_t,\qquad (\Delta_t, B_t, C_t) = \text{functions of } x_t,\quad \bar A_t = e^{\Delta_tA},$$ with $A$ diagonal, applied independently to each channel of the stream. The step size $\Delta_t$ acts as a gate: $\Delta_t\to 0$ gives $\bar A_t\to I$ and $\bar B_t\to 0$ --- the token is ignored and the state is carried over; a large $\Delta_t$ (with $A$ negative) gives $\bar A_t\to 0$ --- the state is erased and overwritten. In the simplest case, $N = 1$, $A = -1$, $B = 1$, the recurrence is exactly $h_t = (1-g_t)\,h_{t-1} + g_t\,x_t$ with $g_t = 1-e^{-\Delta_t}\in(0,1)$: the gate of a classical gated recurrent network, derived instead of postulated.
+
+The model is no longer a convolution. It is still trainable in parallel, because the recurrence $h_t = a_th_{t-1} + b_t$ composes affine maps, and composition of affine maps is associative: all the prefixes can be computed by a parallel scan with $O(n)$ work and $O(\log n)$ depth (Appendix A.5). The costs: $O(n)$ time in training, and at inference a state of fixed size per layer and $O(1)$ work per token, independent of the context length.
+
+**Linear attention again.** The two ideas of this section and the previous one are the same idea.
+
+::: {.statement}
+**Proposition (a selective SSM is masked linear attention).** Let $H_t\in\mathbb{R}^{N\times d_v}$ evolve by $H_t = a_t\,H_{t-1} + b_t\,x_t^{\top}$ with scalars $a_t$ and vectors $b_t\in\mathbb{R}^N$, $x_t\in\mathbb{R}^{d_v}$, $H_0 = 0$, and let $y_t = H_t^{\top}c_t$ with $c_t\in\mathbb{R}^N$. Then $$y_t \;=\; \sum_{s\le t}\Big(\prod_{r=s+1}^{t}a_r\Big)\,\big(c_t^{\top}b_s\big)\,x_s .$$ With $a_t\equiv 1$ this is unnormalized causal linear attention with $\phi(q_t) = c_t$, $\phi(k_s) = b_s$, $v_s = x_s$.
+:::
+
+::: {.argument}
+*Proof.* Unrolling the recurrence, $H_t = \sum_{s\le t}\big(\prod_{r=s+1}^{t}a_r\big)\,b_s x_s^{\top}$ (induction on $t$; the empty product is 1). Transposing and applying to $c_t$: $H_t^{\top}c_t = \sum_{s\le t}\big(\prod_{r=s+1}^{t}a_r\big)\,x_s\,(b_s^{\top}c_t)$. $\square$
+:::
+
+In matrix form, $Y = \big(\Lambda\odot(CB^{\top})\big)X$, where $\Lambda_{ts} = \prod_{r=s+1}^{t}a_r$ for $s\le t$ and 0 otherwise. Linear attention uses the mask $\Lambda$ of ones --- everything in the past weighs the same; the state-space model replaces it by a mask of input-dependent decays, which is what lets it forget. This is the "structured state-space duality" of Dao and Gu (2024), on which Mamba-2 is built. And it implies that the proposition of Section 3.3 applies here too: the state is an associative memory with a fixed number of slots.
+
+**What is given up, precisely.** A model whose state after reading a prefix has $b$ bits can be in at most $2^b$ different conditions, so it cannot reproduce every string of length $n$ over an alphabet $\Sigma$ unless $b\ge n\log_2|\Sigma|$ (Appendix A.6). A Transformer has no such bound, since its "state" is the whole prefix. Jelassi et al. (2024) show both sides: Transformers of modest size copy strings exponentially longer than their size and learn to do so from few examples, while state-space models are limited by their state and, in pretrained form, are markedly worse than Transformers of similar size at copying and at retrieving from the context.
+
+**Assessment.** A fixed-size state is a lossy compression of the prefix; attention is a lossless cache with content-based lookup. Which is preferable depends on the data. Where the signal is dense and locally redundant and sequences are very long --- audio, genomics, time series --- state-space models are competitive or better. For language, where a single earlier token (a name, a number, an instruction) may be needed verbatim an arbitrary distance later, frontier models remain attention-based. The practical outcome so far is the **hybrid**: mostly state-space layers, for cheap bulk processing of long contexts, with attention layers interleaved for retrieval. IBM's Granite 4.0 models (2025), for instance, use nine Mamba-2 blocks for every Transformer block.
+
+## One table
+
+Every model of the course so far can be described by how it summarizes the prefix $x_{1:t}$ before predicting $x_{t+1}$:
+
+| Model | Summary of the prefix | Size of the summary | Work per new token | Exact recall of an arbitrary earlier token |
+|:--|:--|:--|:--|:--|
+| $n$-gram | the last $n-1$ tokens | constant | lookup | only inside the window |
+| Recurrent network, SSM | a vector, updated with gates | constant | $O(1)$ in $n$ | no (lossy) |
+| Linear attention | a matrix $S_t$, rank-one updates | constant | $O(1)$ in $n$ | at most $r$ items |
+| Attention | all keys and values | $O(n)$ | $O(n)$ | yes |
+| Attention, local window | the last $w$ keys and values | $O(w)$ | $O(w)$ | only inside the window |
+
+Read from top to bottom, the table is the history of the field's answer to the second defect of the $n$-gram (Week 1): look further back. Read as a menu, it is the design space of current models, which combine rows --- global attention in some layers, local or recurrent processing in others --- while mixture of experts acts on the orthogonal axis, the position-wise memory. The dense Transformer block of Section 1 is one corner of that space. It is the corner in which nothing is thrown away, and it remains the reference against which every escape is measured.
+
+# Reading a configuration file
+
+The accounting of Sections 1 and 3 is a practical skill: the configuration file published with a model contains a dozen integers, and from them one can compute, before downloading anything, what the model costs to hold, to run and to serve. Here are the relevant fields of the `config.json` of Llama 3 8B, with the symbol of these notes next to each:
+
+```json
+{
+  "hidden_size": 4096,            // d
+  "num_hidden_layers": 32,        // L
+  "num_attention_heads": 32,      // h          -> d_k = 4096 / 32 = 128
+  "num_key_value_heads": 8,       // h_kv       -> GQA, groups of 4
+  "intermediate_size": 14336,     // m          -> 3.5 d
+  "hidden_act": "silu",           //               SwiGLU
+  "vocab_size": 128256,           // V
+  "max_position_embeddings": 8192,//               training context (not a table: RoPE)
+  "rope_theta": 500000.0,         // theta
+  "rms_norm_eps": 1e-05,          // epsilon of RMSNorm
+  "tie_word_embeddings": false,   // c = 2
+  "torch_dtype": "bfloat16"       // 2 bytes per parameter
+}
+```
+
+Five numbers follow.
+
+1. **Parameters.** $N = L(2d^2 + 2dh_{kv}d_k + 3dm + 2d) + d + 2Vd = 8.03\times 10^{9}$ (Section 1.7). For a mixture of experts, compute both $N_{\text{total}}$ and $N_{\text{active}}$.
+2. **Memory of the weights.** $2N$ bytes in 16-bit floats: 16 GB. Quantized to about 4 bits per weight (Week 10), between 4 and 5 GB. This is what decides whether the model fits on a given card at all.
+3. **KV cache per token.** $2Lh_{kv}d_k = 65{,}536$ numbers, 128 KiB in 16 bits; 1 GiB per sequence at 8192 tokens. With the weights loaded, a 24 GB card holds about seven sequences of that length at once; an 80 GB card, about sixty. This is what decides throughput.
+4. **FLOPs per token.** $2N_{\text{active}}\approx 1.6\times 10^{10}$ for the matrix products, plus $4nd$ per layer for the attention over a cache of $n$ tokens: $4.3\times 10^{9}$ at $n = 8192$, a quarter of the rest.
+5. **Position.** RoPE with $\theta = 500{,}000$ and $d_k = 128$: wavelengths from $2\pi\approx 6$ to $2\pi\theta^{1-2/d_k}\approx 2.6$ million tokens. The model was trained at 8192 tokens; nothing in the file says how it behaves beyond that, and Section 1.5 says not to assume.
+
+The same reading applies to any model built from the recipe, and the fields have the same names in most of them. When a configuration file has fields that this lecture did not cover --- a number of experts, a sliding-window size, a latent dimension for the cache --- they are the variations of Sections 1.8 and 3, and each of them moves one of the five numbers.
+
+# Bridge to Lab 3 and to Week 4
+
+**Lab 3 (M3P2), this week.** You will, in plain PyTorch:
+
+1. write RMSNorm, SwiGLU, the rotation of RoPE and grouped-query attention from the formulas of Section 1, each tested against something independent (PyTorch's own module, the proposition of Section 1.5, the attention of Lab 2);
+2. assemble them, behind switches, into one model class that is GPT-2's block or Llama's, and train a GPT of about 10M parameters on the Machado de Assis corpus of Lab 1;
+3. evaluate it in bits per byte on the Lab 1 test set, with the Lab 1 tokenizer, against the interpolated trigram --- the comparison announced in Week 1;
+4. sample from it with temperature, top-$k$ and top-$p$;
+5. change one switch --- learned absolute positions to RoPE --- and compare, including beyond the training length;
+6. (optional) add the KV cache and measure what grouped-query attention saves in it.
+
+The corpus has about 430 thousand training tokens and the model 11 million parameters: some 25 parameters per token, where GPT-2 had about a hundredth of one. The first thing to watch for is therefore not in this lecture: a model in that regime can memorize its training set, and the validation loss turns upward while the training loss keeps falling. The second is that an interpolated trigram, which stores exact counts, is a hard baseline to beat on so little data. Both observations are the introduction to Module 3.
+
+**Week 4.** The model is fixed; the subject becomes how to train it. AdamW and why weight decay is decoupled; warmup and cosine schedules (Lab 3 uses them as black boxes); gradient clipping; mixed precision; how to read a loss curve and diagnose an instability; and the gap between FLOPs and wall-clock time that Section 1.3 opened, with FlashAttention as the main example.
+
+# Exercises (due with Lab 3)
+
+1.  **RMSNorm.** (a) Show that $\mathrm{LN}(h) = \mathrm{RMSNorm}(Ch)$ for $\gamma = \mathbf{1}$, $\beta = 0$, $\epsilon = 0$, where $C = I-\tfrac1d\mathbf{1}\mathbf{1}^{\top}$. (b) Derive the Jacobian of $h\mapsto\hat h = h/\mathrm{RMS}(h)$ and show that its kernel is spanned by $h$. (c) Let $\mathcal{L}$ be a loss that depends on $h$ only through $\hat h$. Show that $\nabla_h\mathcal{L}\perp h$ and that $\|\nabla_h\mathcal{L}\|$ is halved when $h$ is doubled. (d) Describe the image of each of the two normalizations as a subset of $\mathbb{R}^d$ and give its dimension.
+
+2.  **RoPE.** (a) Prove items 1 and 2 of the proposition of Section 1.5 without complex numbers, from $R(\phi)^{\top}R(\psi) = R(\psi-\phi)$. (b) For $d_k = 2$ and frequency $\omega$, show that the score is $\|q\|\|k\|\cos(\omega(t-s)+\varphi)$ and say what $\varphi$ is. (c) Design a query and a key, with energy in $p$ pairs of your choice, whose score is maximal at offset $t-s = 1$ for every $t$; write the score as a function of the offset and say how the choice of pairs controls the sharpness of the peak. (d) Why can no choice of $q$ and $k$ make a RoPE head attend to *absolute* position 0, and how does a causal model get around this?
+
+3.  **Wavelengths.** For base $\theta$ and head dimension $d_k$, the wavelengths are $\lambda_i = 2\pi\theta^{2i/d_k}$. (a) Compute the shortest and the longest for $(\theta,d_k) = (10^4, 64)$ and $(5\times 10^5, 128)$. (b) For each, count the pairs whose wavelength exceeds the training context ($n = 256$ for the first, the lab's model; $n = 8192$ for the second, Llama 3). (c) Position interpolation extends a model trained at context $n$ to context $sn$ by replacing $t$ with $t/s$ in the angles. What happens to the angles seen by each pair? What is lost at the high-frequency end, and why is a short fine-tuning needed?
+
+4.  **Parameter counts.** With the formula of Section 1.7: (a) verify the last row of the table for Llama 2 7B and Llama 3 70B; (b) compute how many parameters GQA removed from Llama 3 8B relative to the same model with $h_{kv} = 32$; (c) Mixtral 8x7B is the Llama-style block with $d = 4096$, $L = 32$, $h = 32$, $h_{kv} = 8$, $m = 14336$, $V = 32000$, untied embeddings, and $E = 8$ experts per layer of which $k = 2$ are active. Compute $N_{\text{total}}$ and $N_{\text{active}}$ and compare with the published 46.7B and 12.9B. (d) Why is the model called "8x7B" although its total is not $8\times 7$B?
+
+5.  **KV-cache arithmetic.** For Llama 3 8B in 16-bit floats: (a) the cache per token and per sequence of 8192 and of 131,072 tokens, with $h_{kv} = 8$ and with $h_{kv} = 32$; (b) the number of concurrent sequences of 8192 tokens that fit on an 80 GB GPU next to the weights, in both cases; (c) the FLOPs spent in attention per generated token at $n = 8192$ and $n = 131{,}072$, compared with $2N$. At which context length does attention over the cache cost as much as the rest of the model?
+
+6.  **The three families.** (a) Give two conditional distributions $p(x_1\mid x_2)$ and $p(x_2\mid x_1)$ on $\{0,1\}^2$ that are not the conditionals of any joint distribution. What does this say about sampling from a masked language model by repeatedly resampling one position at a time? (b) Write the $5\times 5$ mask matrix of a prefix LM whose first two positions are the input. (c) An encoder--decoder with $L/2$ encoder layers and $L/2$ decoder layers of width $d$ and a decoder-only model with $L$ layers of the same width: which has more parameters, and by how much? (d) For an input of $n_x$ tokens and an output of $n_y$, compare the attention FLOPs of the two, and say which one can reuse computation when the same input is followed by a different output.
+
+7.  **Mixture of experts.** (a) With $E$ experts, $k$ active and perfectly uniform routing, how many of the $T$ tokens of a batch does each expert process? If routing is independent and uniform across tokens, what is the standard deviation of that number, and why does it matter for implementation? (b) Show that the gradient of the loss with respect to the router's score $g_e$ is zero for every expert $e$ that was not selected. (c) Suppose one expert receives a slightly larger share of the tokens at initialization. Describe the feedback loop that follows without a balancing loss. (d) A provider serves a dense 37B model and a 671B mixture of experts with 37B active parameters. Compare the two in cost per token, in the hardware needed to hold each, and in what you would expect of their quality.
+
+8.  **Linear attention.** (a) Prove the proposition of Section 3.3. (b) Prove the identity $\mathbb{E}_{w\sim\mathcal{N}(0,I)}\big[e^{w^{\top}q-\|q\|^2/2}\,e^{w^{\top}k-\|k\|^2/2}\big] = e^{q^{\top}k}$ and compute the variance of the quantity inside the expectation. For which pairs $(q,k)$ is the random-feature estimate worst, and why are those the pairs that matter? (c) Causal masking does not preserve rank: give a rank-one $3\times 3$ matrix whose lower-triangular part is invertible. Why does the proposition of Section 3.3 nevertheless hold in the causal case?
+
+9.  **State-space models.** (a) Derive $\bar A$ and $\bar B$ from the continuous system by the variation-of-constants formula. (b) For $N = 1$, $A = -1$, $B = 1$ and $\Delta_t = \mathrm{softplus}(z_t)$, show that $h_t = (1-g_t)h_{t-1}+g_tx_t$ with $g_t = \sigma(z_t)$. (c) Prove the proposition of Section 3.4 and write the mask $\Lambda$ for constant $a_t = a\in(0,1)$; after how many tokens has the weight of an input fallen below 1%? (d) **Discussion.** A colleague argues: "A context of a million tokens is itself a fixed-size state, so the distinction between attention and state-space models is one of degree." Argue for and against, using the table of Section 3.5 and the bound of Appendix A.6.
+
+# Appendix A --- Proofs and derivations {#appendix-a-proofs-and-derivations .unnumbered}
+
+## A.1 RMSNorm: geometry and Jacobian {#a.1-rmsnorm-geometry-and-jacobian .unnumbered}
+
+Ignore $\epsilon$ and the gain, and write $r(h) = \mathrm{RMS}(h) = \|h\|/\sqrt d$ and $\hat h = h/r(h)$. Then $\|\hat h\| = \sqrt d$ for every $h\ne 0$: the image of RMSNorm is the sphere $S^{d-1}(\sqrt d)$, a manifold of dimension $d-1$, and $\hat h$ is the radial projection of $h$ onto it. For layer normalization, $\mathrm{LN}(h) = \widehat{Ch}$ with $C = I-\tfrac1d\mathbf 1\mathbf 1^{\top}$, because the mean of $Ch$ is zero and its RMS is the standard deviation of $h$. The image is the set of vectors of norm $\sqrt d$ orthogonal to $\mathbf 1$, a sphere of dimension $d-2$.
+
+::: {.statement}
+**Proposition.** The Jacobian of $h\mapsto\hat h$ is $\dfrac{1}{r(h)}\Big(I-\tfrac1d\hat h\hat h^{\top}\Big)$. The matrix in parentheses is the orthogonal projection onto $\hat h^{\perp}$.
+:::
+
+::: {.argument}
+*Proof.* $\partial r/\partial h = h^{\top}/(d\,r) = \hat h^{\top}/d$. By the quotient rule, $\partial\hat h/\partial h = I/r - h\,(\partial r/\partial h)/r^2 = \tfrac1r\big(I - \tfrac1d\hat h\hat h^{\top}\big)$. Since $\|\hat h\|^2 = d$, the matrix $\tfrac1d\hat h\hat h^{\top}$ is the orthogonal projection onto the line spanned by $\hat h$. $\square$
+:::
+
+Three consequences. The Jacobian annihilates the radial direction, which is the infinitesimal form of scale invariance. It scales as $1/r$: the larger the stream, the smaller the gradient it receives through a normalized sublayer, as for LayerNorm. And comparing with Appendix A.4 of Week 2, where the projection was onto the complement of $\mathrm{span}\{\mathbf 1,\hat h\}$: the only difference between the two normalizations, at the level of gradients, is one extra direction projected out.
+
+## A.2 RoPE: rotations are the general solution {#a.2-rope-rotations-are-the-general-solution .unnumbered}
+
+::: {.statement}
+**Proposition.** Let $U_t\in\mathbb{R}^{m\times m}$, $t\in\mathbb{Z}$, be matrices such that $U_t^{\top}U_s = G(s-t)$ for all $t,s$, for some function $G$ with $G(0) = I$. Then every $U_t$ is orthogonal, $R := G(1)$ is orthogonal, $U_t = U_0R^{\,t}$ and $G(j) = R^{\,j}$. Conversely, for any orthogonal $U_0$ and $R$ the family $U_t = U_0R^{\,t}$ has the property.
+:::
+
+::: {.argument}
+*Proof.* Taking $s = t$ gives $U_t^{\top}U_t = I$, so each $U_t$ is orthogonal. Taking $s = t+1$ gives $U_t^{\top}U_{t+1} = G(1) = R$, that is, $U_{t+1} = U_tR$; $R = U_0^{\top}U_1$ is a product of orthogonal matrices. By induction in both directions $U_t = U_0R^{\,t}$ for all $t\in\mathbb{Z}$, and then $U_t^{\top}U_s = R^{-t}U_0^{\top}U_0R^{\,s} = R^{\,s-t}$. The converse is the same computation. $\square$
+:::
+
+Now use the real canonical form of an orthogonal matrix: there is an orthogonal $P$ such that $R = P\,D\,P^{\top}$ with $D$ block-diagonal, its blocks being plane rotations $R(\phi_i)$ and entries $\pm1$. Then $$(U_tq)^{\top}(U_sk) = q^{\top}R^{\,s-t}k = (P^{\top}q)^{\top}D^{\,s-t}(P^{\top}k).$$ The fixed orthogonal matrices $U_0$ and $P$ multiply the query and the key before anything else and are absorbed into $W_Q$ and $W_K$, which are free parameters. What remains is $D^{\,t}$: rotation of pair $i$ by the angle $t\phi_i$, which is RoPE with $\omega_i = \phi_i$. The hypothesis $G(0) = I$ says that position must not change the score between a token and itself; without it, $U_t$ could also rescale coordinates, which the projections can already do. So the relative-position requirement, for linear position-dependent maps, leaves exactly one design decision: the angles. RoPE's geometric progression gives the head a bank of frequencies covering every scale from a few tokens to tens of thousands, the same reasoning as for the sinusoidal encodings of Week 2.
+
+## A.3 A previous-token head, explicitly {#a.3-a-previous-token-head-explicitly .unnumbered}
+
+By item 3 of the proposition of Section 1.5, choose a set $I$ of pairs and let $q^{(i)} = 1$, $k^{(i)} = e^{\mathrm{i}\omega_i}$ for $i\in I$ and zero elsewhere. Then $\varphi_i = -\omega_i$ and the score at offset $\Delta = t-s$ is $$\sum_{i\in I}\cos\big(\omega_i(\Delta-1)\big),$$ which equals $|I|$ at $\Delta = 1$ and is strictly smaller elsewhere. With the eight highest-frequency pairs of a head with $d_k = 64$ and $\theta = 10^4$, the scores at $\Delta = 0,1,2,3,4,5$ are $6.93,\ 8.00,\ 6.93,\ 4.35,\ 1.69,\ 0.12$: a bump centred on the previous token. Multiplying $q$ by a constant $\beta$ multiplies the scores by $\beta$, and the softmax then concentrates on $\Delta = 1$ as sharply as desired. With low-frequency pairs instead, $\omega_i(\Delta-1)\approx 0$ for all offsets in the context and the score is flat: the head does not see position. Since $q = W_Q^{\top}h_t$ and $k = W_K^{\top}h_s$ are learned linear functions of the stream, a head can also make the amplitudes depend on content --- "the previous token, if it is a determiner" --- which is the general case.
+
+## A.4 Random features for the softmax kernel {#a.4-random-features-for-the-softmax-kernel .unnumbered}
+
+::: {.statement}
+**Proposition.** For $w\sim\mathcal{N}(0,I_{d_k})$ and $\xi(x) = \exp\!\big(w^{\top}x-\tfrac12\|x\|^2\big)$: $\ \mathbb{E}[\xi(q)\xi(k)] = e^{q^{\top}k}$ and $\ \mathrm{Var}[\xi(q)\xi(k)] = e^{2q^{\top}k}\big(e^{\|q+k\|^2}-1\big)$.
+:::
+
+::: {.argument}
+*Proof.* For a standard Gaussian vector, $\mathbb{E}\,e^{w^{\top}u} = e^{\|u\|^2/2}$. With $u = q+k$: $\mathbb{E}[\xi(q)\xi(k)] = e^{\|q+k\|^2/2-\|q\|^2/2-\|k\|^2/2} = e^{q^{\top}k}$. With $u = 2(q+k)$: $\mathbb{E}[\xi(q)^2\xi(k)^2] = e^{2\|q+k\|^2-\|q\|^2-\|k\|^2} = e^{2q^{\top}k}\,e^{\|q+k\|^2}$; subtract the square of the mean. $\square$
+:::
+
+Averaging over $r$ independent draws $w_1,\dots,w_r$ gives the feature map $\phi(x) = r^{-1/2}\big(\xi_1(x),\dots,\xi_r(x)\big)$ with $\mathbb{E}[\phi(q)^{\top}\phi(k)] = e^{q^{\top}k}$ and positive entries. The relative variance of one feature, $e^{\|q+k\|^2}-1$, grows exponentially with the norms. A sharp attention pattern needs scores that differ by several units, hence queries and keys of large norm, and it is largest precisely for the aligned pairs that carry the attention mass. The approximation is good where attention is diffuse and poor where it is selective, which is the proposition of Section 3.3 seen from the side of estimation.
+
+## A.5 State-space models: discretization, unrolling, scans {#a.5-state-space-models-discretization-unrolling-scans .unnumbered}
+
+**Discretization.** For $\dot h = Ah+Bx$ with $x$ constant on $[\tau,\tau+\Delta]$, variation of constants gives $$h(\tau+\Delta) = e^{\Delta A}h(\tau) + \Big(\int_0^{\Delta}e^{(\Delta-u)A}\,du\Big)Bx = e^{\Delta A}h(\tau) + A^{-1}\big(e^{\Delta A}-I\big)Bx$$ for invertible $A$, which is the recurrence of Section 3.4 with $\bar A = e^{\Delta A}$ and $\bar B = A^{-1}(e^{\Delta A}-I)B$. If the eigenvalues of $A$ have negative real parts, those of $\bar A$ lie inside the unit disc and the influence of an input decays geometrically, with time constants $-1/(\Delta\,\mathrm{Re}\,\lambda)$ steps.
+
+**The gate.** For $N = 1$, $A = -1$, $B = 1$: $\bar A = e^{-\Delta}$ and $\bar B = 1-e^{-\Delta}$, so $h_t = (1-g_t)h_{t-1}+g_tx_t$ with $g_t = 1-e^{-\Delta_t}$. If $\Delta_t = \mathrm{softplus}(z_t) = \log(1+e^{z_t})$, then $g_t = 1-1/(1+e^{z_t}) = \sigma(z_t)$, the logistic gate.
+
+**Unrolling.** With time-varying coefficients, $h_t = \bar A_th_{t-1}+\bar B_tx_t$ gives $h_t = \sum_{s\le t}\big(\bar A_t\bar A_{t-1}\cdots\bar A_{s+1}\big)\bar B_sx_s$. In the time-invariant case the product is $\bar A^{\,t-s}$ and $y_t = \sum_{s\le t}C\bar A^{\,t-s}\bar Bx_s$ is a convolution.
+
+**Parallel scan.** Each step is an affine map $f_t(h) = a_th+b_t$. The composition of two affine maps is affine, $(a_2,b_2)\circ(a_1,b_1) = (a_2a_1,\ a_2b_1+b_2)$, and composition is associative. All the prefix compositions $f_t\circ\cdots\circ f_1$, $t = 1,\dots,n$, can therefore be computed by a parallel prefix algorithm in $O(\log n)$ rounds with $O(n)$ total work, and $h_t$ is the second component of the $t$-th prefix. This is what makes a recurrence with input-dependent coefficients trainable at the speed of a parallel architecture.
+
+## A.6 A fixed-size state cannot copy {#a.6-a-fixed-size-state-cannot-copy .unnumbered}
+
+::: {.statement}
+**Proposition.** Suppose a model reads a string $x_{1:n}\in\Sigma^n$, keeps a state taking at most $2^b$ values, and must then output $x_{1:n}$ as a deterministic function of the state. If it succeeds for every string, then $b\ge n\log_2|\Sigma|$.
+:::
+
+::: {.argument}
+*Proof.* The map from strings to states must be injective, since two strings with the same state would produce the same output. There are $|\Sigma|^n$ strings and at most $2^b$ states. $\square$
+:::
+
+A recurrent or state-space model generating a copy has, when it starts writing, only its state. A Transformer has the whole prefix: at each output position it attends to the corresponding input position, and its "state" grows with $n$. The bound is crude --- a state of a few thousand 16-bit numbers has, formally, many bits --- but the usable capacity of a learned state is far below its nominal size, and the experiments of Jelassi et al. (2024) show the gap at realistic sizes. The same counting argument applies to the matrix state of linear attention.
+
+# Appendix B --- Reference code {#appendix-b-reference-code .unnumbered}
+
+The code follows the notation of the notes and has been checked against the numbers quoted in them. Lab 3 asks you to write B.1 and B.2 yourself.
+
+## B.1 RMSNorm, SwiGLU and the rotation {#b.1-rmsnorm-swiglu-and-the-rotation .unnumbered}
+
+```python
+# RMSNorm (Section 1.3), SwiGLU (Section 1.4) and the rotation of RoPE (Section 1.5).
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class RMSNorm(nn.Module):
+    def __init__(self, d, eps=1e-5):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(d))           # gamma; no bias, no centering
+        self.eps = eps
+
+    def forward(self, x):                                   # x: [..., d]
+        return self.weight * x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+
+class SwiGLU(nn.Module):
+    def __init__(self, d, m):
+        super().__init__()
+        self.gate = nn.Linear(d, m, bias=False)             # W_g: the keys
+        self.up = nn.Linear(d, m, bias=False)               # W_u: "how much"
+        self.down = nn.Linear(m, d, bias=False)             # W_d: the values
+
+    def forward(self, x):
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+def rope_tables(n, dk, theta=10000.0):
+    """cos and sin of t * omega_i, omega_i = theta^(-2i/dk): two tensors [n, dk/2]."""
+    omega = theta ** (-torch.arange(0, dk, 2, dtype=torch.float32) / dk)
+    angles = torch.arange(n, dtype=torch.float32)[:, None] * omega[None, :]
+    return angles.cos(), angles.sin()
+
+def apply_rope(x, cos, sin):
+    """x: [..., n, dk]. Rotates the pair (x[2i], x[2i+1]) at position t by the angle t * omega_i."""
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    y1 = x1 * cos - x2 * sin                                # real part of (x1 + i x2) e^{i t omega}
+    y2 = x1 * sin + x2 * cos                                # imaginary part
+    return torch.stack((y1, y2), dim=-1).flatten(-2)
+```
+
+## B.2 Attention with RoPE and grouped keys and values {#b.2-attention-with-rope-and-grouped-keys-and-values .unnumbered}
+
+```python
+# Causal self-attention with RoPE and grouped keys/values (Sections 1.5-1.6).
+class GroupedQueryAttention(nn.Module):
+    def __init__(self, d, n_heads, n_kv_heads, max_pos, theta):
+        super().__init__()
+        assert d % n_heads == 0 and n_heads % n_kv_heads == 0
+        self.h, self.hkv, self.dk = n_heads, n_kv_heads, d // n_heads
+        self.wq = nn.Linear(d, self.h * self.dk, bias=False)
+        self.wk = nn.Linear(d, self.hkv * self.dk, bias=False)      # d x (h_kv d_k): what GQA shrinks
+        self.wv = nn.Linear(d, self.hkv * self.dk, bias=False)
+        self.wo = nn.Linear(d, d, bias=False)
+        cos, sin = rope_tables(max_pos, self.dk, theta)
+        self.register_buffer("cos", cos, persistent=False)          # tables, not parameters
+        self.register_buffer("sin", sin, persistent=False)
+
+    def forward(self, x):                                           # x: [B, n, d]
+        B, n, _ = x.shape
+        q = self.wq(x).view(B, n, self.h, self.dk).transpose(1, 2)      # [B, h,    n, dk]
+        k = self.wk(x).view(B, n, self.hkv, self.dk).transpose(1, 2)    # [B, h_kv, n, dk]
+        v = self.wv(x).view(B, n, self.hkv, self.dk).transpose(1, 2)
+        q = apply_rope(q, self.cos[:n], self.sin[:n])                   # positions enter here,
+        k = apply_rope(k, self.cos[:n], self.sin[:n])                   # in every layer; v is not rotated
+        g = self.h // self.hkv                                          # query heads per key-value head
+        k, v = k.repeat_interleave(g, dim=1), v.repeat_interleave(g, dim=1)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)     # [B, h, n, dk]
+        return self.wo(y.transpose(1, 2).contiguous().view(B, n, -1))
+```
+
+The expansion with `repeat_interleave` happens after the projections: what a KV cache stores is `k` and `v` with $h_{kv}$ heads, before it. Lab 3 (Section 6) makes this explicit.
+
+## B.3 Block, model and the count for Llama 3 8B {#b.3-block-model-and-the-count-for-llama-3-8b .unnumbered}
+
+```python
+# The block of Section 1.7 and the model. With the configuration of Llama 3 8B the
+# parameter count is the one of the released checkpoint.
+class LlamaBlock(nn.Module):
+    def __init__(self, d, n_heads, n_kv_heads, m, max_pos, theta):
+        super().__init__()
+        self.norm1 = RMSNorm(d)
+        self.attn = GroupedQueryAttention(d, n_heads, n_kv_heads, max_pos, theta)
+        self.norm2 = RMSNorm(d)
+        self.mlp = SwiGLU(d, m)
+
+    def forward(self, x):
+        x = x + self.attn(self.norm1(x))
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+class Llama(nn.Module):
+    def __init__(self, vocab_size, d, n_layers, n_heads, n_kv_heads, m,
+                 max_pos=8192, theta=500000.0, tie=False):
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d)                  # no positional table
+        self.blocks = nn.ModuleList(
+            [LlamaBlock(d, n_heads, n_kv_heads, m, max_pos, theta) for _ in range(n_layers)])
+        self.norm_f = RMSNorm(d)
+        self.head = nn.Linear(d, vocab_size, bias=False)
+        if tie:
+            self.head.weight = self.tok_emb.weight
+
+    def forward(self, idx):                                         # idx: [B, n]
+        x = self.tok_emb(idx)
+        for block in self.blocks:
+            x = block(x)
+        return self.head(self.norm_f(x))                            # logits [B, n, V]
+
+def count(model):
+    return sum(p.numel() for p in model.parameters())
+
+# with torch.device("meta"):          # shapes only: no memory is allocated
+#     llama3_8b = Llama(128256, 4096, 32, 32, 8, 14336)
+# print(count(llama3_8b))             # -> 8030261248
+```
+
+The same class with `(32000, 4096, 32, 32, 32, 11008)` gives 6,738,415,616 (Llama 2 7B) and with `(128256, 8192, 80, 64, 8, 28672)` gives 70,553,706,496 (Llama 3 70B).
+
+## B.4 A mixture-of-experts layer {#b.4-a-mixture-of-experts-layer .unnumbered}
+
+```python
+# A mixture-of-experts layer (Section 3.2), written for clarity: every expert is evaluated
+# on every token and the unselected ones are multiplied by zero. Real implementations
+# gather the tokens routed to each expert and run each expert only on those.
+class MoE(nn.Module):
+    def __init__(self, d, m, n_experts, k):
+        super().__init__()
+        self.k = k
+        self.router = nn.Linear(d, n_experts, bias=False)           # W_r
+        self.experts = nn.ModuleList([SwiGLU(d, m) for _ in range(n_experts)])
+
+    def forward(self, x):                                           # x: [B, n, d]
+        g = self.router(x)                                          # [B, n, E]
+        top = g.topk(self.k, dim=-1)                                # the k largest scores per token
+        w = torch.zeros_like(g).scatter(-1, top.indices, F.softmax(top.values, dim=-1))
+        out = torch.stack([e(x) for e in self.experts], dim=-1)     # [B, n, d, E]
+        return (out * w.unsqueeze(-2)).sum(dim=-1), w               # w: the routing, for the balance loss
+```
+
+To turn the model of B.3 into a Mixtral-style model, replace `SwiGLU(d, m)` in `LlamaBlock` by `MoE(d, m, 8, 2)`. The tensor `w` is zero outside the selected experts, which is the statement of Exercise 7(b): no gradient reaches the router's scores of the experts that were not chosen.
+
+## B.5 Linear attention and the selective recurrence {#b.5-linear-attention-and-the-selective-recurrence .unnumbered}
+
+```python
+# Causal linear attention as prefix sums (Section 3.3): O(n r d) instead of O(n^2 d).
+def linear_attention(q, k, v, phi=lambda x: F.elu(x) + 1):
+    """q, k: [n, dk]; v: [n, dv]. y_t = S_t^T phi(q_t) / z_t^T phi(q_t)."""
+    fq, fk = phi(q), phi(k)                                         # [n, r]
+    S = torch.cumsum(fk[:, :, None] * v[:, None, :], dim=0)         # S_t = sum_{s<=t} phi(k_s) v_s^T
+    z = torch.cumsum(fk, dim=0)                                     # z_t = sum_{s<=t} phi(k_s)
+    num = torch.einsum("tr,trd->td", fq, S)
+    den = (fq * z).sum(dim=-1, keepdim=True)
+    return num / den
+
+# The selective scalar state-space recurrence of the proposition in Section 3.4.
+def selective_ssm(a, b, c, x):
+    """a: [n]; b, c: [n, N]; x: [n, dv]. H_t = a_t H_{t-1} + b_t x_t^T; y_t = H_t^T c_t."""
+    H = torch.zeros(b.size(1), x.size(1))
+    ys = []
+    for t in range(x.size(0)):                                      # O(1) state, O(1) work per token
+        H = a[t] * H + b[t][:, None] * x[t][None, :]
+        ys.append(H.T @ c[t])
+    return torch.stack(ys)
+```
+
+Two checks worth running: `linear_attention` agrees with the quadratic evaluation `tril(phi(q) @ phi(k).T)`, row-normalized, times `v`; and `selective_ssm` agrees with `(Lam * (c @ b.T)) @ x` for the decay mask `Lam` of the proposition --- with `a` all ones, `Lam` is the causal mask and the two functions compute the same thing up to normalization. The `cumsum` in the first function materializes all the states $S_t$, which is the simplest way to train and not the cheapest in memory.
+
+# References for this lecture {#references-for-this-lecture .unnumbered}
+
+**Textbooks and courses**
+
+-   Jurafsky, D.; Martin, J. H. *Speech and Language Processing*, 3rd ed. (online draft), ch. 9 (the Transformer), ch. 10 (large language models) and ch. 11 (masked language models). <https://web.stanford.edu/~jurafsky/slp3/>
+
+-   Stanford CS336, *Language Modeling from Scratch*, lecture 3 (architectures and hyperparameters) --- a survey of which variant each published model uses, with the measurements behind the choices.
+
+-   Raschka, S. *Build a Large Language Model (From Scratch)*. Manning, 2024, and the author's *The Big LLM Architecture Comparison* (online, updated through 2026) --- block diagrams of current open-weight models side by side.
+
+**The recipe**
+
+-   Touvron, H. et al. LLaMA: open and efficient foundation language models. arXiv:2302.13971, 2023. Llama 2: arXiv:2307.09288, 2023.
+
+-   Xiong, R. et al. On layer normalization in the Transformer architecture. *ICML*, 2020.
+
+-   Zhang, B.; Sennrich, R. Root mean square layer normalization. *NeurIPS*, 2019.
+
+-   Ivanov, A. et al. Data movement is all you need: a case study on optimizing Transformers. *MLSys*, 2021.
+
+-   Dauphin, Y. N.; Fan, A.; Auli, M.; Grangier, D. Language modeling with gated convolutional networks. *ICML*, 2017.
+
+-   Shazeer, N. GLU variants improve Transformer. arXiv:2002.05202, 2020.
+
+-   Su, J. et al. RoFormer: enhanced Transformer with rotary position embedding. arXiv:2104.09864, 2021.
+
+-   Barbero, F. et al. Round and round we go! What makes rotary positional encodings useful? *ICLR*, 2025.
+
+-   Press, O.; Smith, N. A.; Lewis, M. Train short, test long: attention with linear biases enables input length extrapolation. *ICLR*, 2022.
+
+-   Xiong, W. et al. Effective long-context scaling of foundation models. arXiv:2309.16039, 2023. Chen, S. et al. Extending context window of large language models via positional interpolation. arXiv:2306.15595, 2023. Peng, B. et al. YaRN: efficient context window extension of large language models. arXiv:2309.00071, 2023.
+
+-   Shazeer, N. Fast Transformer decoding: one write-head is all you need. arXiv:1911.02150, 2019.
+
+-   Ainslie, J. et al. GQA: training generalized multi-query Transformer models from multi-head checkpoints. *EMNLP*, 2023.
+
+-   Narang, S. et al. Do Transformer modifications transfer across implementations and applications? *EMNLP*, 2021.
+
+**The three families**
+
+-   Devlin, J.; Chang, M.-W.; Lee, K.; Toutanova, K. BERT: pre-training of deep bidirectional Transformers for language understanding. *NAACL*, 2019.
+
+-   Raffel, C. et al. Exploring the limits of transfer learning with a unified text-to-text Transformer. *JMLR*, 21, 2020. Lewis, M. et al. BART. *ACL*, 2020.
+
+-   Warner, B. et al. Smarter, better, faster, longer: a modern bidirectional encoder for fast, memory efficient, and long context finetuning and inference (ModernBERT). arXiv:2412.13663, 2024.
+
+-   Sahoo, S. S. et al. Simple and effective masked diffusion language models. *NeurIPS*, 2024. Shi, J. et al. Simplified and generalized masked diffusion for discrete data. *NeurIPS*, 2024.
+
+**Beyond the dense block**
+
+-   Jacobs, R. A.; Jordan, M. I.; Nowlan, S. J.; Hinton, G. E. Adaptive mixtures of local experts. *Neural Computation*, 3, 1991. Shazeer, N. et al. Outrageously large neural networks: the sparsely-gated mixture-of-experts layer. *ICLR*, 2017.
+
+-   Jiang, A. Q. et al. Mixtral of experts. arXiv:2401.04088, 2024. DeepSeek-AI. DeepSeek-V3 technical report. arXiv:2412.19437, 2024.
+
+-   Katharopoulos, A.; Vyas, A.; Pappas, N.; Fleuret, F. Transformers are RNNs: fast autoregressive Transformers with linear attention. *ICML*, 2020.
+
+-   Choromanski, K. et al. Rethinking attention with Performers. *ICLR*, 2021.
+
+-   Gu, A.; Goel, K.; Ré, C. Efficiently modeling long sequences with structured state spaces. *ICLR*, 2022.
+
+-   Gu, A.; Dao, T. Mamba: linear-time sequence modeling with selective state spaces. arXiv:2312.00752, 2023.
+
+-   Dao, T.; Gu, A. Transformers are SSMs: generalized models and efficient algorithms through structured state space duality. *ICML*, 2024.
+
+-   Jelassi, S.; Brandfonbrener, D.; Kakade, S. M.; Malach, E. Repeat after me: Transformers are better than state space models at copying. *ICML*, 2024.

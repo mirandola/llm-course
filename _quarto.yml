@@ -37,6 +37,7 @@ website:
         - section: "Module 2 — The Transformer architecture"
           contents:
             - notes/M2P1.qmd
+            - notes/M3P1.qmd
     - id: labs
       title: "Labs"
       style: docked
@@ -44,6 +45,7 @@ website:
         - labs/index.qmd
         - labs/lab1.qmd
         - labs/lab2.qmd
+        - labs/lab3.qmd
   page-footer:
     left: "Heudson Mirandola · Instituto de Matemática, UFRJ"
     right: "Built with Quarto"
