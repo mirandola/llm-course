@@ -10,6 +10,6 @@ proofs in an appendix and reference code; the slides follow the same sections.
 |:--:|:--:|:---|
 | 1 | 1 | [Language modeling, perplexity and tokenization](M1P1.qmd) |
 | 2 | 2 | [Embeddings, attention and the Transformer block](M2P1.qmd) |
-| 3 | 2 | *The Llama recipe; the three families* — coming |
+| 3 | 2 | [The Llama recipe, the three families, and the escapes from the dense block](M3P1.qmd) |
 
 Notes for later weeks are added as the course goes on.

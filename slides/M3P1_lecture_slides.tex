@@ -1,0 +1,1456 @@
+% Slides M3P1 -- The Llama recipe, the three families, and the escapes from the dense block
+% Large Language Models (60h) -- Module 2, lecture 2 -- Week 3
+%
+% Compile with: pdflatex M3P1_lecture_slides.tex (twice, for the table of contents)
+% Derived from the lecture notes M3P1.qmd; sections and examples match one to one.
+% One idea per frame; details and proofs are in the notes.
+% No overlays (\pause, \uncover): each frame is one page.
+
+\documentclass[11pt,aspectratio=169]{beamer}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+
+% --- Theme: deliberately neutral, to be replaced by the course's usual theme ---
+\usetheme{default}
+\usecolortheme{default}
+\useinnertheme{rectangles}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{%
+  \hfill{\scriptsize\insertsection\quad\insertframenumber/\inserttotalframenumber}\hspace{0.5em}\vspace{0.3em}}
+\setbeamertemplate{section in toc}[sections numbered]
+\setbeamercolor{block title}{bg=structure!15,fg=structure}
+\setbeamercolor{block body}{bg=structure!5}
+\setbeamertemplate{blocks}[rounded][shadow=false]
+\setbeamerfont{frametitle}{series=\bfseries}
+\setbeamertemplate{itemize item}{\textbullet}
+\setbeamertemplate{itemize subitem}{--}
+\setlength{\leftmargini}{1.2em}
+\AtBeginSection[]{\begin{frame}{Outline}\tableofcontents[currentsection]\end{frame}}
+
+% --- Python code ---
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  commentstyle=\color{gray!70!black}\itshape,
+  keywordstyle=\color{structure}\bfseries,
+  stringstyle=\color{red!60!black},
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!50},
+  xleftmargin=0.5em,
+  inputencoding=utf8,
+  extendedchars=true,
+}
+
+% --- Shorthands ---
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Lc}{\mathcal{L}}
+\newcommand{\ptheta}{p_{\theta}}
+\newcommand{\sm}{\mathrm{softmax}}
+\newcommand{\LN}{\mathrm{LN}}
+\newcommand{\RN}{\mathrm{RMSNorm}}
+\newcommand{\RMS}{\mathrm{RMS}}
+\newcommand{\MLP}{\mathrm{MLP}}
+\newcommand{\MHA}{\mathrm{MHA}}
+\newcommand{\SiLU}{\mathrm{SiLU}}
+\newcommand{\one}{\mathbf{1}}
+\newcommand{\T}{^{\top}}
+\newcommand{\dest}[1]{\textcolor{structure}{\textbf{#1}}}
+\newcommand{\hook}[1]{{\small\textcolor{gray!60!black}{\textit{#1}}}}
+
+% --- tikz styles ---
+\tikzset{
+  box/.style={draw, rounded corners=2pt, minimum width=2.9cm, minimum height=0.55cm, font=\small, fill=structure!8},
+  newbox/.style={box, fill=orange!22},
+  op/.style={draw, circle, inner sep=1pt, font=\small, fill=white},
+  arr/.style={-{Latex[length=2mm]}, thick},
+  cellon/.style={fill=structure!55},
+  celloff/.style={fill=gray!28},
+}
+% a mask drawn as an n x n grid: \maskcell{row}{col}{style}
+\newcommand{\maskcell}[3]{\fill[#3] (#2*0.32, -#1*0.32) rectangle ++(0.30, -0.30);}
+
+\title{The Llama recipe, the three families,\\ and the escapes from the dense block}
+\subtitle{Large Language Models \,\textperiodcentered\, Module 2, lecture 2 (M3P1) \,\textperiodcentered\, Week 3}
+\author{Heudson Mirandola}
+\institute{Instituto de Matemática, UFRJ}
+\date{November 2026}
+
+\begin{document}
+
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+\begin{frame}{Where we are}
+  Week 2 ended with a complete decoder-only Transformer in 70 lines,\\
+  and the remark that its \emph{structure} has been stable since 2019.
+
+  \vspace{1em}
+  Today: what is \emph{not} stable.
+  \begin{enumerate}
+    \item \textbf{Inside the block:} every piece has been replaced --- the \dest{Llama recipe}.
+    \item \textbf{Around the block:} same block, another mask and objective --- the \dest{three families}.
+    \item \textbf{Instead of the block:} three attempts to escape its costs ---\\
+          \dest{mixture of experts}, \dest{linear attention}, \dest{state-space models} (overview).
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}{One idea organizes the lecture}
+  \begin{block}{}
+    \centering\large
+    None of the changes between GPT-2 and a current model\\
+    is about what the network can \textbf{represent}.\\[0.5em]
+    Each one \textbf{moves a cost}.
+  \end{block}
+
+  \vspace{0.6em}
+  \begin{center}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    cost of \ldots & paid by \ldots \\
+    \midrule
+    optimization at depth & pre-norm \\
+    wall-clock time & RMSNorm \\
+    parameters per unit of quality & SwiGLU, mixture of experts \\
+    what must be learned from data & RoPE \\
+    memory at inference & GQA, state-space models \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  To understand an architecture is to know which cost each piece pays for.
+\end{frame}
+
+\begin{frame}{Objectives}
+  By the end of the lecture you should be able to
+  \begin{enumerate}
+    \item write RMSNorm, SwiGLU, RoPE and GQA from their formulas, and say what each is for;
+    \item prove that RoPE scores depend on the offset only, and read a head's score as a
+          trigonometric polynomial in the offset;
+    \item compute parameters, KV cache and FLOPs of a model from its configuration file;
+    \item describe the three families as three masks and three objectives, and say why the
+          causal one prevailed;
+    \item state precisely what mixture of experts, linear attention and state-space models
+          gain and what each gives up.
+  \end{enumerate}
+
+  \vspace{0.6em}
+  \textbf{New symbols:} $h_{kv}$ = key--value heads, $m$ = MLP hidden width, $\theta$ = RoPE base,\\
+  $E$ = experts, $k$ = experts active per token.
+  $R(\phi) = \begin{pmatrix}\cos\phi & -\sin\phi\\ \sin\phi & \cos\phi\end{pmatrix}$.
+\end{frame}
+
+% =====================================================================
+\section{The Llama recipe}
+
+\begin{frame}{What changed, at a glance}
+  The two lines of the block are the same:
+  $H \leftarrow H + \mathrm{Attn}(\mathrm{Norm}(H))$,\quad $H \leftarrow H + \MLP(\mathrm{Norm}(H))$.
+
+  \vspace{0.6em}
+  \small\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Piece} & \textbf{GPT-2 (2019)} & \textbf{Llama recipe (2023--)} & \textbf{Pays for} \\
+    \midrule
+    placement & pre-norm & pre-norm & trainability at depth \\
+    normalization & LayerNorm & \dest{RMSNorm} & wall-clock time \\
+    MLP & GELU, 2 matrices, $4d$ & \dest{SwiGLU}, 3 matrices, $\frac83d$ & quality per parameter \\
+    position & learned table, at input & \dest{RoPE}, on $q,k$, every layer & relative offsets \\
+    keys, values & $h$ heads & \dest{GQA}: $h_{kv}<h$ heads & KV-cache memory \\
+    biases, dropout & yes & no & simplicity \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{0.8em}
+  \normalsize
+  Not designed as a whole: RMSNorm 2019, SwiGLU 2020, RoPE 2021, GQA 2023.\\
+  Llama (2023) combined them; Mistral, Qwen, Gemma, DeepSeek, Phi \ldots\ followed.
+
+  \vspace{0.4em}
+  \hook{Learn this block and you can read the code of almost any current model.}
+\end{frame}
+
+\begin{frame}{Pre-norm, revisited: the stream grows like $\sqrt{l}$}
+  \textbf{Post-norm:} $h\leftarrow\LN(h+f(h))$ \qquad \textbf{Pre-norm:} $h\leftarrow h+f(\LN(h))$
+
+  \vspace{0.8em}
+  In pre-norm every sublayer reads a normalized input, so what it writes has a scale that
+  does not depend on the stream. At initialization the $2L$ contributions are roughly
+  uncorrelated, each of squared norm $\approx\sigma_f^2d$:
+  \[
+    \E\,\|h^{(l)}\|^2 \;\approx\; \|h^{(0)}\|^2 + l\,\sigma_f^2\,d .
+  \]
+
+  \begin{itemize}
+    \item The norm grows like $\sqrt{l}$.
+    \item The \emph{relative} change made by sublayer $l$ is of order $1/\sqrt{l}$.
+    \item The output is read through a final normalization (direction only):\\
+          perturbing a late layer moves the output by a factor $1/\sqrt{L}$ less.
+  \end{itemize}
+
+  \vspace{0.4em}
+  Late layers make small corrections to a large vector.
+\end{frame}
+
+\begin{frame}{Pre-norm vs.\ post-norm: the gradients}
+  In post-norm the stream is renormalized after every addition:\\
+  every contribution is of the same order as the stream, at every depth.
+
+  \vspace{0.8em}
+  \begin{block}{Xiong et al.\ (2020), at initialization}
+    Gradient of the loss w.r.t.\ the last layer's MLP weights:
+    \[
+      \text{post-norm: } O\big(d\sqrt{\ln d}\big)\qquad\qquad
+      \text{pre-norm: } O\big(d\sqrt{\ln d/L}\big)
+    \]
+  \end{block}
+
+  \vspace{0.4em}
+  \begin{itemize}
+    \item Post-norm: large gradients near the output $\Rightarrow$ small learning rate, long warmup.
+    \item Pre-norm: deeper models train; less sensitive to the schedule.
+    \item Price: the stream is never normalized $\Rightarrow$ a \dest{final normalization} is required.
+    \item Bonus: the identity path is clean --- the residual-stream reading of Week 2 is exact.
+  \end{itemize}
+
+  \vspace{0.3em}
+  \hook{Variations in circulation: normalize input \emph{and} output of each sublayer (Gemma); QK-norm.}
+\end{frame}
+
+\begin{frame}{RMSNorm}
+  Zhang and Sennrich (2019): rescale by the root mean square, and nothing else.
+  \[
+    \RN(h) \;=\; \gamma\odot\frac{h}{\RMS(h)},\qquad
+    \RMS(h) = \sqrt{\tfrac1d\textstyle\sum_{i=1}^{d}h_i^2 + \epsilon}
+  \]
+
+  \vspace{0.3em}
+  Compared with LayerNorm: \dest{no centering, no bias}.
+
+  \vspace{0.8em}
+  With $C = I-\frac1d\one\one\T$ (projection onto $\one^{\perp}$) and $\gamma=\one$, $\beta=0$:
+  \begin{block}{}
+    \centering $\LN(h) \;=\; \RN(Ch)$
+  \end{block}
+
+  \vspace{0.3em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{RMSNorm} maps onto the sphere of radius $\sqrt d$:\\
+      removes \emph{one} degree of freedom (scale).
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{LayerNorm} maps onto that sphere $\cap\ \one^{\perp}$:\\
+      removes \emph{two} (scale and mean).
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{RMSNorm: what is kept, what is lost}
+  \textbf{Kept:} scale invariance, $\RN(\alpha h)=\RN(h)$, and the self-stabilizing Jacobian
+  \[
+    \frac{\partial\hat h}{\partial h} \;=\; \frac{1}{\RMS(h)}\Big(I-\tfrac1d\hat h\hat h\T\Big),\qquad
+    \hat h = h/\RMS(h).
+  \]
+  Everything Week 2 used normalization for depends only on this.
+
+  \vspace{0.8em}
+  \textbf{Lost:} invariance to $h\mapsto h+c\,\one$.
+
+  \vspace{0.3em}
+  The hypothesis of the paper: that invariance contributes nothing.\\
+  Nothing observed since contradicts it.
+
+  \vspace{0.6em}
+  \hook{One can argue it costs something: in a LayerNorm model no sublayer can read the
+  component of the stream along $\one$ --- one direction out of $d$ is unusable.}
+\end{frame}
+
+\begin{frame}{Why bother: FLOPs are not time}
+  \begin{itemize}
+    \item Parameters saved: $d$ per normalization. Negligible.
+    \item FLOPs saved: $O(d)$ per token against $O(d^2)$ for the matrix products. Negligible.
+  \end{itemize}
+
+  \vspace{0.6em}
+  The saving that matters is in \dest{time}.
+
+  \vspace{0.4em}
+  A matrix product does much arithmetic per byte moved.\\
+  A normalization does almost none: its cost is reading and writing the activations.
+
+  \vspace{0.6em}
+  \begin{center}
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    BERT training profile (Ivanov et al.\ 2021) & FLOPs & runtime \\
+    \midrule
+    normalization & 0.17\% & $\approx 25\%$ \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  RMSNorm: one pass over the vector instead of two; reported speed-ups of 7--64\%.
+
+  \vspace{0.5em}
+  \begin{block}{A theme of Week 4}
+    FLOPs count arithmetic; time is often spent moving memory.
+  \end{block}
+\end{frame}
+
+\begin{frame}{SwiGLU: definition and budget}
+  Week 2: $\MLP(h) = W_2\,\sigma(W_1h)$, \ $W_1\in\R^{4d\times d}$. \quad Gated variant (Shazeer 2020):
+  \[
+    \MLP_{\text{SwiGLU}}(h) \;=\; W_d\Big[\SiLU(W_g h)\odot(W_u h)\Big],\qquad
+    W_g,W_u\in\R^{m\times d},\ \ W_d\in\R^{d\times m}
+  \]
+  with $\SiLU(x) = x\,\sigma(x)$. The hidden vector is a \dest{product} of two linear images of $h$.
+
+  \vspace{0.8em}
+  \textbf{Keeping the budget.} Three matrices cost $3dm$. To match $8d^2$:
+  \[
+    3dm = 8d^2 \;\Longrightarrow\; m = \tfrac83 d = \tfrac23\cdot 4d .
+  \]
+
+  \vspace{0.2em}
+  This is the origin of the odd widths in configuration files:
+  \begin{itemize}
+    \item Llama 2 7B: $\frac83\cdot 4096 = 10922.7\to$ \texttt{11008} (rounded up to a multiple of 256);
+    \item Llama 3 8B: deliberately wider, \texttt{14336} $=3.5d$.
+  \end{itemize}
+
+  \vspace{0.2em}
+  FLOPs per token unchanged at equal parameters: the accounting of Week 2 survives.
+\end{frame}
+
+\begin{frame}{SwiGLU: what the multiplication buys}
+  The activation change (GELU $\to$ SiLU) is cosmetic: nearly the same graph.\\
+  The structural change is the \dest{multiplication}.
+
+  \vspace{0.6em}
+  Key--value reading (Week 2), $\kappa_j,u_j$ = rows of $W_g,W_u$; $\nu_j$ = columns of $W_d$:
+  \[
+    \MLP_{\text{SwiGLU}}(h) \;=\; \sum_{j=1}^{m}
+      \underbrace{\SiLU(\kappa_j\T h)}_{\text{does the key match?}}\;
+      \underbrace{(u_j\T h)}_{\text{how much?}}\;\nu_j
+  \]
+
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{GELU MLP:} the coefficient of $\nu_j$ is a function of \emph{one} projection,
+      $\kappa_j\T h$ --- a ridge function.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{SwiGLU:} a function of \emph{two}. In the gate's linear regime:
+      $(\kappa_j\T h)(u_j\T h)$, a rank-one quadratic form.
+    \end{column}
+  \end{columns}
+
+  \vspace{0.8em}
+  Each unit is more expressive; there are two thirds as many of them.
+\end{frame}
+
+\begin{frame}{SwiGLU: how much it buys}
+  Little, and consistently.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item Small improvements in pretraining loss and downstream scores,\\
+          at equal parameters and equal compute; later ablations agree.
+    \item No derivation. The paper's closing sentence attributes the success\\
+          of these architectures ``as all else, to divine benevolence''.
+  \end{itemize}
+
+  \vspace{1em}
+  \begin{block}{Why it is in the recipe}
+    A small gain that costs nothing accumulates over a training run of trillions of
+    tokens. Not because anyone can derive it.
+  \end{block}
+\end{frame}
+
+\begin{frame}{RoPE: definition}
+  \begin{columns}[T]
+    \begin{column}{0.60\textwidth}
+      Su et al.\ (2021). $d_k$ even; frequencies
+      \[
+        \omega_i = \theta^{-2i/d_k},\quad i=0,\dots,\tfrac{d_k}{2}-1,\quad \theta=10^4 .
+      \]
+      For each position $t$:
+      \[
+        R_t = \mathrm{blockdiag}\big(R(t\omega_0),\dots,R(t\omega_{d_k/2-1})\big)
+      \]
+      In every layer, for each head:
+      \[
+        \tilde q_t = R_t\,q_t,\qquad \tilde k_s = R_s\,k_s,
+      \]
+      scores $\tilde q_t\T\tilde k_s/\sqrt{d_k}$ as before.
+
+      \vspace{0.4em}
+      \dest{Values are not rotated. Nothing is added to the embeddings. The table $P$ disappears.}
+    \end{column}
+    \begin{column}{0.38\textwidth}
+      \centering
+      \begin{tikzpicture}[scale=1.5]
+        \draw[gray!50] (0,0) circle (1);
+        \draw[-{Latex[length=2mm]}, gray] (-1.2,0) -- (1.3,0);
+        \draw[-{Latex[length=2mm]}, gray] (0,-1.2) -- (0,1.3);
+        \draw[arr, structure] (0,0) -- (20:1) node[right, font=\scriptsize] {$k^{(i)}$ at $s$};
+        \draw[arr, structure] (0,0) -- (65:1) node[above right, font=\scriptsize] {$k^{(i)}$ at $s{+}1$};
+        \draw[arr, orange!80!black] (0,0) -- (110:1) node[above left, font=\scriptsize] {$q^{(i)}$ at $t$};
+        \draw[arr, orange!80!black] (0,0) -- (155:1) node[left, font=\scriptsize] {at $t{+}1$};
+        \draw[-{Latex[length=1.5mm]}] (20:0.45) arc (20:65:0.45);
+        \node[font=\scriptsize] at (42:0.62) {$\omega_i$};
+        \draw[-{Latex[length=1.5mm]}] (110:0.45) arc (110:155:0.45);
+      \end{tikzpicture}
+
+      \vspace{0.2em}
+      {\small Pair $i$: both vectors turn by $\omega_i$ per position. The angle \emph{between}
+      them depends on $t-s$ only.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{RoPE is relative}
+  \begin{block}{Proposition}
+    For all $q,k\in\R^{d_k}$ and positions $t,s$:
+    \begin{enumerate}
+      \item $\|R_tq\| = \|q\|$;
+      \item $(R_tq)\T(R_sk) = q\T R_{s-t}\,k$ \ --- depends on $t-s$ only; equals $q\T k$ for $s=t$;
+      \item with $q^{(i)} = q_{2i}+\mathrm{i}\,q_{2i+1}$ (pair $i$ as a complex number),
+      \[
+        (R_tq)\T(R_sk) = \sum_{i}\big|q^{(i)}\big|\big|k^{(i)}\big|\cos\!\big(\omega_i(t-s)+\varphi_i\big),
+        \quad \varphi_i = \arg q^{(i)}-\arg k^{(i)} .
+      \]
+    \end{enumerate}
+  \end{block}
+
+  \vspace{0.3em}
+  \textbf{Proof.} $R(\phi)$ is orthogonal and $R(\phi)R(\psi)=R(\phi+\psi)$, so
+  $R_t\T R_s = R_{s-t}$: items 1, 2.\\
+  Pair $i$ of $R_tq$ is $q^{(i)}e^{\mathrm{i}\omega_it}$, and $\langle a,b\rangle_{\R^2} = \mathrm{Re}(a\bar b)$:
+  the pair contributes
+  $\mathrm{Re}\big(q^{(i)}\overline{k^{(i)}}e^{\mathrm{i}\omega_i(t-s)}\big)$. \hfill$\square$
+\end{frame}
+
+\begin{frame}{Reading the proposition}
+  As a function of the offset $\Delta = t-s$, a head's score is a\\
+  \dest{trigonometric polynomial} with $d_k/2$ fixed frequencies;\\
+  amplitudes and phases are set by the content of $q$ and $k$.
+
+  \vspace{0.8em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{A positional head}
+        Energy in the \emph{high}-frequency pairs, phases $\varphi_i=-\omega_i$:
+        every cosine peaks at $\Delta=1$.\\[0.3em]
+        $\Rightarrow$ ``attend to the previous token''.\\[0.3em]
+        {\small 8 highest pairs, $d_k=64$: scores at $\Delta=0..5$ are
+        6.9, \textbf{8.0}, 6.9, 4.4, 1.7, 0.1.}
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{A content head}
+        Energy in the \emph{low}-frequency pairs: $\omega_i\Delta\approx 0$ over the whole
+        context, the rotation is almost the identity.\\[0.3em]
+        $\Rightarrow$ score $\approx q\T k$, whatever the distance.
+      \end{block}
+    \end{column}
+  \end{columns}
+
+  \vspace{0.6em}
+  The spectrum splits a head's dimensions into channels that see position sharply and
+  channels that hardly see it. Trained models use them this way (Barbero et al.\ 2025).
+\end{frame}
+
+\begin{frame}{Why rotations: the general solution}
+  The construction looks like one choice among many. It is not.
+
+  \vspace{0.6em}
+  \begin{block}{Proposition (notes, A.2)}
+    Let positions act on queries and keys by linear maps $U_t$, with
+    \[
+      (U_tq)\T(U_sk) = q\T G(s-t)\,k\quad\text{for all } q,k,\qquad G(0)=I .
+    \]
+    Then $U_t = U_0R^{\,t}$ for a single \emph{orthogonal} matrix $R$.
+  \end{block}
+
+  \vspace{0.3em}
+  \textbf{Proof.} $s=t$: $U_t\T U_t=I$. \ $s=t+1$: $U_{t+1}=U_tG(1)$. Induction. \hfill$\square$
+
+  \vspace{0.6em}
+  Every orthogonal matrix is, in a suitable orthonormal basis,\\
+  block-diagonal with plane rotations (and signs).\\
+  The change of basis and $U_0$ are absorbed by $W_Q$, $W_K$.
+
+  \vspace{0.6em}
+  \dest{Rotating pairs of coordinates is the general solution. The only freedom: the angles.}
+\end{frame}
+
+\begin{frame}{What RoPE costs and what it gives}
+  \begin{itemize}
+    \item \textbf{No parameters.} The table $P\in\R^{n_{\max}\times d}$ is gone, and the hard limit
+          $n\le n_{\max}$ with it.
+    \vspace{0.3em}
+    \item \textbf{Relative offsets do not have to be learned.}\\
+          Learned table: ``one position back'' is a different pair of rows for every $t$;\\
+          the model must discover from data that they all mean the same.\\
+          RoPE: true by construction. \hook{A statement about sample efficiency --- Lab 3 measures it.}
+    \vspace{0.3em}
+    \item \textbf{Applied at every layer}, where it is used (the scores).\\
+          The residual stream holds content only.
+    \vspace{0.3em}
+    \item \textbf{Absolute position is not available from RoPE:} scores are invariant to shifting
+          the whole sequence. The causal mask restores what is needed (Week 2).
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Length: runs at any length, does not work at any length}
+  Wavelengths $2\pi/\omega_i$: from $2\pi\approx 6$ tokens to $2\pi\theta^{1-2/d_k}$.
+
+  \vspace{0.4em}
+  \begin{center}
+  \small
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    $(\theta,\ d_k)$ & shortest & longest & context $n$ & pairs with wavelength $>n$ \\
+    \midrule
+    $(10^4,\ 64)$ --- Lab 3 & 6.3 & 47\,117 & 256 & 19 of 32 \\
+    $(10^4,\ 128)$ --- Llama 2 & 6.3 & 54\,410 & 4096 & 18 of 64 \\
+    $(5\cdot 10^5,\ 128)$ --- Llama 3 & 6.3 & 2\,559\,196 & 8192 & 29 of 64 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  The low-frequency pairs complete a small fraction of a turn inside the training
+  context. At longer offsets they reach \dest{angles never seen in training}.
+
+  \vspace{0.5em}
+  \begin{itemize}
+    \item In practice quality degrades beyond the training length. \hook{Lab 3, Section 5.2.}
+    \item Remedies act on the frequencies: a larger base ($\theta=500\,000$ in Llama 3);\\
+          rescaling when extending a trained model (position interpolation, YaRN) + fine-tuning.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{The alternatives, for reference}
+  \small\setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}llllll@{}}
+    \toprule
+    \textbf{Scheme} & \textbf{Acts on} & \textbf{Params} & \textbf{Relative?} & \textbf{Length} & \textbf{Used by} \\
+    \midrule
+    Learned absolute & input & $n_{\max}d$ & no & hard limit & GPT-2, BERT \\
+    Sinusoidal & input & 0 & approx. & soft & Transformer (2017) \\
+    Relative bias & scores & few & yes & bucketed & T5 \\
+    ALiBi: $-\mu_h|t-s|$ & scores & 0 & yes & extrapolates & few \\
+    \dest{RoPE} & $q,k$, each layer & 0 & yes & soft & most since 2023 \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{1.2em}
+  \normalsize
+  The trend, top to bottom: position moves from the \emph{input} into the \emph{scores},\\
+  and from \emph{absolute} to \emph{relative}.
+\end{frame}
+
+\begin{frame}{Grouped-query attention: the problem is the cache}
+  The four substitutions so far concern training. This one concerns \dest{inference}.
+
+  \vspace{0.6em}
+  KV cache (Week 2): per sequence, one key and one value of dimension $d_k$\\
+  per layer, per head, per past position:
+  \[
+    \text{KV cache} = 2\cdot L\cdot n\cdot h\cdot d_k = 2Lnd\ \text{numbers}.
+  \]
+
+  \textbf{$L=32$, $d=4096$, 16-bit floats:} 512 KiB \emph{per token}; 4 GiB for 8192 tokens.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item The weights are shared by all sequences in a batch. \dest{The cache is not.}
+    \item On a serving GPU the cache, not the model, decides how many requests fit.
+    \item Each new token reads the whole cache and does little arithmetic per byte:\\
+          generation is bound by memory traffic --- the RMSNorm story again.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Grouped-query attention: definition}
+  \begin{columns}[T]
+    \begin{column}{0.56\textwidth}
+      \textbf{Multi-query} (Shazeer 2019): $h$ query heads, \emph{one} key--value head.
+      Cache $\div h$; quality drops.
+
+      \vspace{0.5em}
+      \textbf{Grouped-query} (Ainslie et al.\ 2023):\\
+      $h_{kv}$ key--value heads, each shared by $h/h_{kv}$ consecutive query heads.
+      \[
+        W_Q\in\R^{d\times hd_k},\qquad W_K,W_V\in\R^{d\times h_{kv}d_k}
+      \]
+      Query head $j$ reads key--value head $\lfloor j\,h_{kv}/h\rfloor$.
+
+      \vspace{0.5em}
+      $h_{kv}=h$: multi-head.\quad $h_{kv}=1$: multi-query.
+
+      \vspace{0.5em}
+      Still $h$ distinct attention patterns: the queries differ.
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \centering
+      \begin{tikzpicture}[x=0.52cm, y=0.9cm, font=\scriptsize]
+        \foreach \j in {0,...,7} {
+          \node[draw, fill=orange!25, minimum width=0.42cm, minimum height=0.42cm, inner sep=0pt] (q\j) at (\j, 2) {$q$};
+        }
+        \foreach \g in {0,1} {
+          \node[draw, fill=structure!25, minimum width=1.9cm, minimum height=0.42cm, inner sep=0pt] (kv\g) at (1.5+4*\g, 0) {$k,v$};
+        }
+        \foreach \j in {0,1,2,3} { \draw[arr, thin] (q\j.south) -- (kv0.north); }
+        \foreach \j in {4,5,6,7} { \draw[arr, thin] (q\j.south) -- (kv1.north); }
+        \node at (3.5, 2.7) {$h = 8$ query heads};
+        \node at (3.5, -0.7) {$h_{kv} = 2$ key--value heads (cached)};
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Grouped-query attention: what it saves and what it does not}
+  \textbf{Saves:} the cache becomes $2\cdot L\cdot n\cdot h_{kv}\cdot d_k$ numbers --- smaller by $h/h_{kv}$.
+
+  \vspace{0.4em}
+  \begin{center}
+  \begin{tabular}{@{}lrr@{}}
+    \toprule
+    Llama 3 8B ($h=32$, $d_k=128$, 16 bits) & $h_{kv}=32$ & $h_{kv}=8$ \\
+    \midrule
+    per token & 512 KiB & 128 KiB \\
+    8192 tokens & 4 GiB & 1 GiB \\
+    131\,072 tokens & 64 GiB & 16 GiB \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  {\small (The weights of the model in 16 bits: 16 GB.)}
+
+  \vspace{0.6em}
+  \textbf{Does not save:}
+  \begin{itemize}
+    \item attention FLOPs: still $h$ score matrices of size $n\times n$;
+    \item parameters, much: $W_K,W_V$ shrink --- 25M per layer out of 218M --- a side effect.
+  \end{itemize}
+
+  \vspace{0.4em}
+  An inference-memory optimization that happens to be free at training time.\\
+  \hook{Same family: multi-head latent attention (DeepSeek), quantized caches. Week 10.}
+\end{frame}
+
+\begin{frame}{The assembled block}
+  \begin{columns}[T]
+    \begin{column}{0.36\textwidth}
+      \centering
+      \begin{tikzpicture}[node distance=0.32cm]
+        \node[box] (emb) {$E[x]$ \ + \ $P$};
+        \node[box, above=of emb] (ln1) {LayerNorm};
+        \node[box, above=of ln1] (att) {MHA, $h$ heads};
+        \node[box, above=of att] (ln2) {LayerNorm};
+        \node[box, above=of ln2] (mlp) {GELU MLP, $4d$};
+        \node[box, above=of mlp] (lnf) {LayerNorm};
+        \node[box, above=of lnf] (un) {unembed (tied)};
+        \foreach \a/\b in {emb/ln1, ln1/att, att/ln2, ln2/mlp, mlp/lnf, lnf/un} \draw[arr] (\a) -- (\b);
+        \node[draw, dashed, rounded corners, fit=(ln1)(mlp), inner sep=3pt, label={[font=\scriptsize]left:$\times L$}] {};
+        \node[above=0.1cm of un, font=\small\bfseries] {GPT-2};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.36\textwidth}
+      \centering
+      \begin{tikzpicture}[node distance=0.32cm]
+        \node[newbox] (emb) {$E[x]$};
+        \node[newbox, above=of emb] (ln1) {RMSNorm};
+        \node[newbox, above=of ln1] (att) {GQA + RoPE};
+        \node[newbox, above=of att] (ln2) {RMSNorm};
+        \node[newbox, above=of ln2] (mlp) {SwiGLU, $\frac83d$};
+        \node[newbox, above=of mlp] (lnf) {RMSNorm};
+        \node[box, above=of lnf] (un) {unembed};
+        \foreach \a/\b in {emb/ln1, ln1/att, att/ln2, ln2/mlp, mlp/lnf, lnf/un} \draw[arr] (\a) -- (\b);
+        \node[draw, dashed, rounded corners, fit=(ln1)(mlp), inner sep=3pt, label={[font=\scriptsize]left:$\times L$}] {};
+        \node[above=0.1cm of un, font=\small\bfseries] {Llama};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.26\textwidth}
+      \small
+      Same wiring.\\[0.3em]
+      (Residual connections around attention and MLP omitted in the drawing.)\\[0.8em]
+      Also:\\
+      \textbf{no biases}\\
+      \textbf{no dropout}\\[0.8em]
+      Tying: small models tie, large ones do not.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Counting parameters of the recipe}
+  \[
+    N = L\Big(\underbrace{2d^2}_{W_Q,W_O} + \underbrace{2d\,h_{kv}d_k}_{W_K,W_V} + \underbrace{3dm}_{\text{SwiGLU}} + \underbrace{2d}_{\text{gains}}\Big) + d + cVd,
+    \qquad c=\begin{cases}1 & \text{tied}\\ 2 & \text{untied}\end{cases}
+  \]
+  \small
+  \begin{center}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    & GPT-2 small & Llama 2 7B & Llama 3 8B & Llama 3 70B \\
+    \midrule
+    $d$ & 768 & 4096 & 4096 & 8192 \\
+    $L$ & 12 & 32 & 32 & 80 \\
+    $h$ / $h_{kv}$ & 12 / 12 & 32 / 32 & 32 / 8 & 64 / 8 \\
+    $m$ & 3072 & 11008 & 14336 & 28672 \\
+    $V$ & 50\,257 & 32\,000 & 128\,256 & 128\,256 \\
+    training context & 1024 & 4096 & 8192 & 8192 \\
+    RoPE base $\theta$ & --- & $10^4$ & $5\cdot10^5$ & $5\cdot10^5$ \\
+    $N$ from the formula & 124M & 6.74B & 8.03B & 70.6B \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  \normalsize
+  Llama 3 8B: the formula gives \textbf{8\,030\,261\,248} --- the released checkpoint, to the last unit.
+\end{frame}
+
+\begin{frame}{Does any of it matter?}
+  Honest answer: \textbf{no single piece changes the loss by much.}
+
+  \vspace{0.4em}
+  \begin{itemize}
+    \item Narang et al.\ (2021): most proposed modifications do not transfer across
+          codebases and tasks. The survivors are small changes of this kind.
+    \item RoPE has the clearest effect (relative positions, context length).
+    \item RMSNorm and GQA do not aim at quality at all.
+  \end{itemize}
+
+  \vspace{0.6em}
+  Why did the field converge, then?
+
+  \begin{block}{A standard block is a public good}
+    One fused attention kernel, one quantization toolchain, one serving engine, one set
+    of known-good hyperparameters --- for every model. Deviating means losing that.
+  \end{block}
+
+  \vspace{0.2em}
+  2026: variations (extra norms, compressed caches, local-window layers) ---\\
+  and one structural change that became nearly universal: \dest{the MLP is no longer dense} (Section 3).
+\end{frame}
+
+% =====================================================================
+\section{The three families}
+
+\begin{frame}{One block, three masks}
+  The block does not care about the mask or the objective: they are chosen \emph{outside} it.
+
+  \vspace{0.6em}
+  \begin{center}
+  \begin{tikzpicture}
+    % encoder: all on
+    \begin{scope}[shift={(0,0)}]
+      \foreach \r in {0,...,5} \foreach \c in {0,...,5} { \maskcell{\r}{\c}{cellon} }
+      \node[font=\small\bfseries] at (0.95, 0.35) {encoder};
+      \node[font=\scriptsize] at (0.95, -2.25) {bidirectional};
+    \end{scope}
+    % decoder: causal
+    \begin{scope}[shift={(4.2,0)}]
+      \foreach \r in {0,...,5} \foreach \c in {0,...,5} {
+        \ifnum\c>\r \maskcell{\r}{\c}{celloff} \else \maskcell{\r}{\c}{cellon} \fi }
+      \node[font=\small\bfseries] at (0.95, 0.35) {decoder};
+      \node[font=\scriptsize] at (0.95, -2.25) {causal: $t$ sees $s\le t$};
+    \end{scope}
+    % prefix LM
+    \begin{scope}[shift={(8.4,0)}]
+      \foreach \r in {0,...,5} \foreach \c in {0,...,5} {
+        \ifnum\r<3
+          \ifnum\c<3 \maskcell{\r}{\c}{cellon} \else \maskcell{\r}{\c}{celloff} \fi
+        \else
+          \ifnum\c>\r \maskcell{\r}{\c}{celloff} \else \maskcell{\r}{\c}{cellon} \fi
+        \fi }
+      \node[font=\small\bfseries] at (0.95, 0.35) {encoder--decoder};
+      \node[font=\scriptsize] at (0.95, -2.25) {$x$: bidirectional; $y$: causal};
+      \draw[thick, orange!80!black] (-0.02, 0.02) rectangle (0.94, -0.94);
+      \node[font=\scriptsize, orange!80!black] at (-0.35, -0.45) {$x$};
+      \node[font=\scriptsize] at (-0.35, -1.42) {$y$};
+    \end{scope}
+  \end{tikzpicture}
+  \end{center}
+
+  {\small Row = query position $t$, column = key position $s$; dark = allowed.}
+
+  \vspace{0.4em}
+  One formula, $\sm\big(QK\T/\sqrt{d_k}+M\big)V$, three attention types:\\
+  \textbf{bidirectional} ($M=0$), \textbf{causal} ($M_{ts}=-\infty$ for $s>t$),
+  \textbf{cross} ($Q$ from one sequence, $K,V$ from another).
+\end{frame}
+
+\begin{frame}{The three families}
+  \small
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{4.0cm}@{}}
+    \toprule
+    & \textbf{Encoder-only} & \textbf{Decoder-only} & \textbf{Encoder--decoder} \\
+    \midrule
+    Mask & none & causal & none (enc.), causal + cross (dec.) \\
+    Objective & masked language modeling & next-token prediction & next-token prediction of the output given a (corrupted) input \\
+    Models & $p(x_t\mid x_{\ne t})$ at masked positions & $p(x)=\prod_t p(x_t\mid x_{<t})$ & $p(y\mid x)=\prod_t p(y_t\mid y_{<t},x)$ \\
+    Joint distribution? & \textbf{no} & yes & yes, over outputs \\
+    Produces & a vector per token & text & text \\
+    Examples & BERT, RoBERTa, ModernBERT & GPT, Llama, nearly all LLMs & original Transformer, T5, BART, Whisper \\
+    \bottomrule
+  \end{tabular}
+\end{frame}
+
+\begin{frame}{Encoders and masked language modeling}
+  With no mask the next token is visible: next-token prediction is impossible.\\
+  BERT (Devlin et al.\ 2019) hides the targets instead.
+
+  \vspace{0.5em}
+  Choose a random subset $\mathcal{M}$ of positions (15\%), corrupt the input there, recover:
+  \[
+    \Lc_{\text{MLM}} = -\,\E_{\mathcal{M}}\sum_{t\in\mathcal{M}}\log\ptheta\big(x_t\mid\tilde x\big)
+  \]
+
+  Of the chosen positions: 80\% $\to$ \texttt{[MASK]}, 10\% $\to$ random token, 10\% unchanged\\
+  --- so the model must keep a good representation of \emph{every} token.
+
+  \vspace{0.6em}
+  \begin{block}{What it is good for}
+    $h^{(L)}_t$ has seen left \emph{and} right context: strictly more than a causal model
+    at the same position. For classification, extraction, retrieval, reranking, a 150M
+    encoder is often as accurate as a decoder a hundred times larger. \hook{Week 6.}
+  \end{block}
+\end{frame}
+
+\begin{frame}{What masked language modeling is not}
+  \begin{itemize}
+    \item \textbf{Not a distribution over sequences.} The conditionals
+          $\ptheta(x_t\mid x_{\ne t})$ need not be the conditionals of any joint
+          distribution. No factorization to sample from: an encoder does not generate.
+          \hook{Exercise 6.}
+    \vspace{0.3em}
+    \item \textbf{15\% of the signal.} Only masked positions produce a loss, against
+          100\% for a causal model.
+    \vspace{0.3em}
+    \item \textbf{Train--test mismatch.} \texttt{[MASK]} never appears at inference.
+  \end{itemize}
+
+  \vspace{0.6em}
+  \begin{block}{Remark: masked diffusion}
+    The limitation is the \emph{fixed} masking rate. With $r\sim\mathrm{Uniform}(0,1)$
+    and weight $1/r$,
+    \[
+      \E_r\ \tfrac1r\ \E_{\mathcal{M}\sim\mathrm{Bern}(r)}\textstyle\sum_{t\in\mathcal{M}}-\log\ptheta(x_t\mid\tilde x)
+      \;\ge\; -\log\ptheta(x)
+    \]
+    for a genuine generative model that unmasks a few positions at a time\\
+    (Sahoo et al.\ 2024; Shi et al.\ 2024). An active research direction.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Encoders did not stop in 2019}
+  \textbf{ModernBERT} (Warner et al.\ 2024): the Llama recipe applied to an encoder.
+
+  \vspace{0.6em}
+  \begin{center}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    & BERT (2019) & ModernBERT (2024) \\
+    \midrule
+    normalization & post-norm, LayerNorm & pre-norm \\
+    position & learned absolute & RoPE \\
+    MLP & GELU & gated (GeGLU) \\
+    biases & yes & no \\
+    context & 512 & 8192 \\
+    attention & global, every layer & alternates global and local window \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.6em}
+  The block of Section 1 is not specific to decoders.
+\end{frame}
+
+\begin{frame}{Encoder--decoder}
+  Two stacks. The \textbf{encoder} reads the source bidirectionally.\\
+  The \textbf{decoder} generates autoregressively; each block has \emph{three} sublayers:\\
+  causal self-attention, \dest{cross-attention}, MLP.
+  \[
+    \mathrm{CrossAttn}(H^{\text{dec}},H^{\text{enc}}) =
+    \sm\!\Big(\frac{(H^{\text{dec}}W_Q)(H^{\text{enc}}W_K)\T}{\sqrt{d_k}}\Big)\,H^{\text{enc}}W_V
+  \]
+  Rectangular scores, $n_y\times n_x$; no mask. Every output position sees the whole input.
+
+  \vspace{0.6em}
+  \textbf{Pretraining needs pairs.} T5 manufactures them by \emph{span corruption}:\\
+  remove random spans, replace each by a sentinel, ask the decoder for the spans.\\
+  T5 also cast every task as text-to-text --- the step decoder-only models took over.
+
+  \vspace{0.6em}
+  Today: speech recognition (Whisper), dedicated translation. Otherwise rare.\\
+  \hook{No lab of this course uses it.}
+\end{frame}
+
+\begin{frame}{Why the decoder-only model won}
+  Mostly scale and uniformity --- not the mask being better at any one task.
+
+  \vspace{0.4em}
+  \begin{enumerate}
+    \item \textbf{One objective for everything.} Any task is a continuation. Nothing to design
+          per task; the model does tasks nobody trained it for (in-context learning).
+    \item \textbf{Every token is a training signal:} $n$ predictions per pass, against $0.15n$.
+    \item \textbf{A proper likelihood:} the cross-entropy of Week 1, in bits per byte;
+          samples come from the model that was trained.
+    \item \textbf{The cache.} A prefix's representation never changes when text is appended;
+          a bidirectional encoder must be rerun whenever its input changes.
+    \item \textbf{One stack:} simpler to scale, optimize and serve than two coupled ones.
+  \end{enumerate}
+
+  \vspace{0.4em}
+  \textbf{Given up:} a causal model reads its input with one hand tied. For pure representation
+  tasks, encoders of equal size are better. \hook{Week 6.}
+\end{frame}
+
+\begin{frame}{The three families are three masks}
+  A decoder-only model on the concatenation $[x;y]$ defines $p(y\mid x)$:\\
+  it does what an encoder--decoder does, reading the input causally.
+
+  \vspace{0.6em}
+  Remove even that difference with a mask that is bidirectional on $x$ and causal on $y$:
+  \[
+    M_{\text{prefix}} = \begin{pmatrix} 0 & -\infty\\ 0 & M_{\text{causal}}\end{pmatrix}
+  \]
+  --- an encoder--decoder with shared weights.
+
+  \vspace{0.8em}
+  \begin{block}{}
+    The block is one. The families differ in what each position is allowed to see\\
+    and in what it is asked to predict.
+  \end{block}
+\end{frame}
+
+% =====================================================================
+\section{Beyond the dense block}
+
+\begin{frame}{The costs to escape}
+  Week 2, per layer and per sequence of $n$ tokens:
+  \[
+    \text{FLOPs} \approx \underbrace{24\,n\,d^2}_{\text{projections and MLP}} + \underbrace{4\,n^2\,d}_{\text{attention scores}},
+    \qquad \text{cache} = 2Lnh_{kv}d_k .
+  \]
+
+  Two structural facts behind these terms:
+
+  \vspace{0.4em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \begin{block}{The model is dense}
+        Every parameter takes part in every token:
+        cost per token $\propto$ model size.\\[0.4em]
+        Escape: \textbf{mixture of experts}.
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Attention keeps everything}
+        The summary of a prefix of length $n$ has size $\propto n$; each new token consults all of it.\\[0.4em]
+        Escapes: \textbf{linear attention}, \textbf{SSMs}.
+      \end{block}
+    \end{column}
+  \end{columns}
+
+  \vspace{0.6em}
+  An overview: one definition, one proposition, one honest assessment each.
+\end{frame}
+
+\begin{frame}{Mixture of experts: the idea}
+  \begin{columns}[T]
+    \begin{column}{0.56\textwidth}
+      Two thirds of a block's parameters are in the MLP --- a key--value memory.
+      A memory need not be consulted in full for every token.
+
+      \vspace{0.5em}
+      Replace the MLP by $E$ MLPs (\textbf{experts}); each token uses $k\ll E$,
+      chosen by a \textbf{router}:
+      \[
+        g = W_rh\in\R^E,\qquad \mathcal{T} = \text{top-}k(g),
+      \]
+      \[
+        \mathrm{MoE}(h) = \sum_{e\in\mathcal{T}}\frac{e^{g_e}}{\sum_{e'\in\mathcal{T}}e^{g_{e'}}}\,\MLP_e(h).
+      \]
+      The router is one linear layer.\\
+      Attention is untouched.
+    \end{column}
+    \begin{column}{0.42\textwidth}
+      \centering
+      \begin{tikzpicture}[font=\scriptsize]
+        \node[box, minimum width=1.4cm] (h) at (0,0) {$h_t$};
+        \node[box, minimum width=1.4cm, fill=orange!25] (r) at (0,1.0) {router $W_r$};
+        \foreach \e/\x/\st in {1/-2.0/celloff, 2/-1.2/cellon, 3/-0.4/celloff, 4/0.4/celloff, 5/1.2/cellon, 6/2.0/celloff} {
+          \node[draw, \st, minimum width=0.68cm, minimum height=0.55cm, inner sep=0pt] (e\e) at (\x, 2.2) {$\e$};
+        }
+        \node[op] (s) at (0, 3.7) {$+$};
+        \draw[arr] (h) -- (r);
+        \draw[arr] (r) -- (e2.south); \draw[arr] (r) -- (e5.south);
+        \draw[arr] (e2.north) to[out=90, in=200] (s); \draw[arr] (e5.north) to[out=90, in=-20] (s);
+      \end{tikzpicture}
+
+      \vspace{0.3em}
+      {\small $E = 6$ experts $\MLP_1,\dots,\MLP_6$; the router sends this token to $k = 2$ of them.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Mixture of experts: the accounting}
+  The model now has \dest{two sizes}:
+  \[
+    N_{\text{total}}\approx L\,(N_{\text{attn}} + E\,N_{\MLP}),\quad
+    N_{\text{active}}\approx L\,(N_{\text{attn}} + k\,N_{\MLP}),\quad
+    \text{FLOPs/token}\approx 2N_{\text{active}} .
+  \]
+  Total $\to$ memory to hold it. \quad Active $\to$ compute per token.
+
+  \vspace{0.4em}
+  \begin{center}
+  \small
+  \begin{tabular}{@{}lccrr@{}}
+    \toprule
+    Model & experts / layer & active / token & $N_{\text{total}}$ & $N_{\text{active}}$ \\
+    \midrule
+    Mixtral 8x7B (2023) & 8 & 2 & 46.7B & 12.9B \\
+    DeepSeek-V3 (2024) & 256 + 1 shared & 8 + 1 & 671B & 37B \\
+    gpt-oss-120b (2025) & 128 & 4 & 117B & 5.1B \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.2em}
+  Trend: many small experts, a few per cent active.\\
+  By 2026 nearly every large open-weight model is a mixture of experts.
+
+  \vspace{0.5em}
+  \textbf{Gained:} at fixed \emph{active} size (fixed compute per token), a lower loss than the
+  dense model --- more capacity to store what the data contains.
+\end{frame}
+
+\begin{frame}{Mixture of experts: what is paid}
+  \begin{itemize}
+    \item \textbf{Memory.} All $N_{\text{total}}$ must be loaded. MoE trades memory for compute:\\
+          right for a provider paying for GPU time, often wrong for a laptop limited by RAM.
+    \vspace{0.3em}
+    \item \textbf{Routing is discrete.} Top-$k$ is not differentiable. An expert that is not
+          selected receives no gradient and cannot signal that it should have been.\\
+          Left alone, routing collapses onto a few experts.
+    \vspace{0.3em}
+    \item \textbf{Load balancing.} An auxiliary loss (or a correction to the router's
+          scores) penalizes uneven use --- a second objective competing with the first.
+    \vspace{0.3em}
+    \item \textbf{Uneven batches.} Experts receive different numbers of tokens.
+  \end{itemize}
+
+  \vspace{0.5em}
+  \begin{block}{What the experts are not}
+    Not specialists in topics. In Mixtral, routing shows no clear assignment by subject;
+    it follows surface properties --- the token, its position, syntax.\\
+    An expert is a slice of a large key--value memory, selected by a learned hash.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Linear attention: the idea}
+  Causal attention as a ratio of sums, with $\kappa(q,k)=\exp(q\T k/\sqrt{d_k})$:
+  \[
+    y_t = \frac{\sum_{s\le t}\kappa(q_t,k_s)\,v_s}{\sum_{s\le t}\kappa(q_t,k_s)}
+  \]
+  The $n^2$ comes from evaluating $\kappa$ on all pairs.
+
+  \vspace{0.4em}
+  Replace the kernel by one that \dest{factorizes}: $\kappa(q,k)=\phi(q)\T\phi(k)$, $\phi:\R^{d_k}\to\R^r$.\\
+  The query comes out of both sums (Katharopoulos et al.\ 2020):
+  \[
+    y_t = \frac{S_t\T\phi(q_t)}{z_t\T\phi(q_t)},\qquad
+    S_t = \sum_{s\le t}\phi(k_s)v_s\T\in\R^{r\times d_v},\qquad z_t=\sum_{s\le t}\phi(k_s)
+  \]
+  \[
+    S_t = S_{t-1}+\phi(k_t)v_t\T,\qquad z_t = z_{t-1}+\phi(k_t)
+  \]
+  Cost $O(n\,r\,d_v)$. The layer is a \dest{recurrent network} with a fixed-size state:\\
+  no cache that grows with the context.
+\end{frame}
+
+\begin{frame}{Linear attention: what is given up}
+  The state $S_t$ is an associative memory with $r$ slots.
+
+  \begin{block}{Proposition (retrieval capacity)}
+    $n$ stored pairs $(k_s,v_s)$. An item is \emph{exactly retrievable} if some query returns
+    $y=v_s$, whatever the values.
+    \begin{enumerate}
+      \item Linear attention, features in $\R^r$: at most $r$ items are exactly retrievable.
+      \item Softmax attention, distinct keys of equal norm: every item, to arbitrary
+            precision, for every $n$.
+    \end{enumerate}
+  \end{block}
+
+  \textbf{Proof.} (1) Output $=\sum_sc_s(q)v_s$ with $c(q)\propto\Phi_K\phi(q)$, $\Phi_K\in\R^{n\times r}$.
+  Retrieving item $s$ needs $c(q)\propto e_s$; the column space of $\Phi_K$ has dimension $\le r$.
+  (2) $q=\beta k_s$, $\beta\to\infty$, Cauchy--Schwarz. \hfill$\square$
+
+  \vspace{0.4em}
+  What the exponential buys: concentrating on \emph{one} key among arbitrarily many,\\
+  with a memory that grows with the context.
+\end{frame}
+
+\begin{frame}{Linear attention: assessment}
+  It did not replace softmax attention in language models. Two reasons:
+
+  \vspace{0.5em}
+  \begin{enumerate}
+    \item The capacity limit shows up in exactly the tasks that distinguish Transformers:\\
+          retrieving and copying specific content from the context.
+    \vspace{0.3em}
+    \item The problem was less pressing than it seemed:
+      \begin{itemize}
+        \item below the crossover $n\approx 6d$ the quadratic term is not dominant (Week 2);
+        \item FlashAttention removed the quadratic \emph{memory} with no approximation.
+      \end{itemize}
+  \end{enumerate}
+
+  \vspace{0.6em}
+  \textbf{Random features} (Performer): $\phi$ such that $\E[\phi(q)\T\phi(k)] = e^{q\T k}$.\\
+  Relative variance per feature: $e^{\|q+k\|^2}-1$ --- good where attention is diffuse,\\
+  poor where it is selective. \hook{Notes, A.4.}
+
+  \vspace{0.6em}
+  The idea survives, reinterpreted as a recurrence with a matrix-valued state.
+\end{frame}
+
+\begin{frame}{State-space models: a controlled linear system}
+  Start from the other end: recurrence made trainable.
+  \[
+    \dot h(\tau) = A\,h(\tau)+B\,x(\tau),\qquad y(\tau)=C\,h(\tau),\qquad h\in\R^N
+  \]
+  Sample with step $\Delta$, input held constant on each interval (exact):
+  \[
+    h_t = \bar A\,h_{t-1}+\bar B\,x_t,\qquad \bar A = e^{\Delta A},\quad \bar B = A^{-1}\big(e^{\Delta A}-I\big)B
+  \]
+  Unrolled: $y_t=\sum_{s\le t}C\bar A^{\,t-s}\bar B\,x_s$ --- a \dest{convolution}.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item \textbf{Training:} a convolution is computed for all positions in parallel.
+    \item \textbf{Inference:} a recurrence with a state of fixed size.
+  \end{itemize}
+
+  \vspace{0.4em}
+  S4 (Gu, Goel, Ré 2022): $A$ structured to retain a long history; the first recurrent
+  architecture to handle dependencies over tens of thousands of steps.
+\end{frame}
+
+\begin{frame}{Selectivity: Mamba}
+  A time-invariant system treats every input alike: it cannot decide that one token is
+  worth remembering and the next is not. Fatal for language.
+
+  \vspace{0.5em}
+  Mamba (Gu and Dao 2023): the coefficients become functions of the current input.
+  \[
+    h_t = \bar A_t\,h_{t-1}+\bar B_t\,x_t,\qquad y_t = C_t\,h_t,\qquad
+    (\Delta_t,B_t,C_t) = \text{functions of } x_t,\quad \bar A_t = e^{\Delta_tA}
+  \]
+
+  The step size is a \dest{gate}:
+  \begin{itemize}
+    \item $\Delta_t\to0$: $\bar A_t\to I$, $\bar B_t\to0$ --- ignore the token, keep the state;
+    \item $\Delta_t$ large ($A<0$): $\bar A_t\to0$ --- erase and overwrite.
+  \end{itemize}
+
+  \vspace{0.3em}
+  Simplest case $N=1$, $A=-1$, $B=1$, $\Delta_t=\mathrm{softplus}(z_t)$:
+  \[
+    h_t=(1-g_t)\,h_{t-1}+g_t\,x_t,\qquad g_t=\sigma(z_t)
+  \]
+  --- the gate of a classical gated RNN, derived instead of postulated.
+
+  \vspace{0.3em}
+  {\small Still parallel: affine maps compose associatively $\Rightarrow$ parallel scan, $O(n)$ work, $O(\log n)$ depth.}
+\end{frame}
+
+\begin{frame}{A selective SSM is masked linear attention}
+  \begin{block}{Proposition (Dao and Gu 2024)}
+    Let $H_t = a_tH_{t-1}+b_tx_t\T$ with scalars $a_t$, $b_t\in\R^N$, $H_0=0$, and
+    $y_t = H_t\T c_t$. Then
+    \[
+      y_t = \sum_{s\le t}\Big(\prod_{r=s+1}^{t}a_r\Big)\big(c_t\T b_s\big)\,x_s .
+    \]
+    With $a_t\equiv1$: unnormalized causal linear attention,
+    $\phi(q_t)=c_t$, $\phi(k_s)=b_s$, $v_s=x_s$.
+  \end{block}
+
+  \vspace{0.3em}
+  In matrix form: $Y = \big(\Lambda\odot(CB\T)\big)X$, \quad $\Lambda_{ts}=\prod_{r=s+1}^{t}a_r$ for $s\le t$.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item Linear attention: $\Lambda$ = ones. Everything in the past weighs the same.
+    \item State-space model: $\Lambda$ = input-dependent decays. It can \emph{forget}.
+  \end{itemize}
+
+  \vspace{0.4em}
+  Consequence: the capacity proposition applies here too.\\
+  The state is an associative memory with a fixed number of slots.
+\end{frame}
+
+\begin{frame}{State-space models: what is given up, and where they stand}
+  \begin{block}{A fixed-size state cannot copy (notes, A.6)}
+    A state of $b$ bits distinguishes at most $2^b$ prefixes: reproducing every string
+    of length $n$ over $\Sigma$ needs $b\ge n\log_2|\Sigma|$. A Transformer's ``state'' is the
+    whole prefix.
+  \end{block}
+
+  Jelassi et al.\ (2024): Transformers copy strings exponentially longer than their size;
+  state-space models are limited by their state, and pretrained ones are markedly worse
+  at copying and at retrieval from context.
+
+  \vspace{0.6em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Fixed state} = lossy compression of the prefix.\\
+      Good when the signal is dense and locally redundant, and sequences are very long:
+      audio, genomics, time series.
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{Attention} = lossless cache with content lookup.\\
+      Needed when one earlier token (a name, a number, an instruction) must be recalled
+      verbatim.
+    \end{column}
+  \end{columns}
+
+  \vspace{0.6em}
+  Practical outcome so far: the \dest{hybrid}. E.g.\ IBM Granite 4.0 (2025):\\
+  nine Mamba-2 blocks for every Transformer block.
+\end{frame}
+
+\begin{frame}{One table}
+  How each model summarizes the prefix $x_{1:t}$ before predicting $x_{t+1}$:
+
+  \vspace{0.2em}
+  \footnotesize
+  \begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{3.5cm}p{1.2cm}>{\raggedright\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}p{3.1cm}@{}}
+    \toprule
+    \textbf{Model} & \textbf{Summary of the prefix} & \textbf{Size} & \textbf{Work per token} & \textbf{Exact recall of an earlier token} \\
+    \midrule
+    $n$-gram & last $n-1$ tokens & constant & lookup & only inside the window \\
+    RNN, SSM & a vector, gated updates & constant & $O(1)$ in $n$ & no (lossy) \\
+    Linear attention & a matrix, rank-one updates & constant & $O(1)$ in $n$ & at most $r$ items \\
+    Attention & all keys and values & $O(n)$ & $O(n)$ & yes \\
+    Attention, local window & last $w$ keys and values & $O(w)$ & $O(w)$ & only inside the window \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{0.5em}
+  \normalsize
+  Top to bottom: the answers to the $n$-gram's second defect --- look further back.\\
+  As a menu: the design space of current models, which combine rows.
+
+  \vspace{0.3em}
+  \dest{The dense block is the corner where nothing is thrown away: the reference for every escape.}
+\end{frame}
+
+% =====================================================================
+\section{Reading a configuration file}
+
+\begin{frame}[fragile]{\texttt{config.json} of Llama 3 8B}
+\begin{lstlisting}[style=py, language={}]
+{
+  "hidden_size": 4096,              // d
+  "num_hidden_layers": 32,          // L
+  "num_attention_heads": 32,        // h      -> d_k = 4096 / 32 = 128
+  "num_key_value_heads": 8,         // h_kv   -> GQA, groups of 4
+  "intermediate_size": 14336,       // m      -> 3.5 d
+  "hidden_act": "silu",             //           SwiGLU
+  "vocab_size": 128256,             // V
+  "max_position_embeddings": 8192,  //           training context (not a table: RoPE)
+  "rope_theta": 500000.0,           // theta
+  "rms_norm_eps": 1e-05,            // epsilon of RMSNorm
+  "tie_word_embeddings": false,     // c = 2
+  "torch_dtype": "bfloat16"         // 2 bytes per parameter
+}
+\end{lstlisting}
+  A dozen integers. Before downloading anything, one can compute what the model costs
+  to hold, to run and to serve.
+\end{frame}
+
+\begin{frame}{Five numbers}
+  \begin{enumerate}
+    \item \textbf{Parameters.} $N = L(2d^2+2dh_{kv}d_k+3dm+2d)+d+2Vd = 8.03\times10^9$.\\
+          For a mixture of experts: $N_{\text{total}}$ \emph{and} $N_{\text{active}}$.
+    \item \textbf{Memory of the weights.} $2N$ bytes in 16 bits: 16 GB. At $\approx4$ bits: 4--5 GB.\\
+          \hook{Decides whether the model fits on a card at all.}
+    \item \textbf{KV cache per token.} $2Lh_{kv}d_k$ numbers: 128 KiB; 1 GiB at 8192 tokens.\\
+          A 24 GB card: about seven such sequences next to the weights. \hook{Decides throughput.}
+    \item \textbf{FLOPs per token.} $2N_{\text{active}}\approx1.6\times10^{10}$, plus $4nd$ per
+          layer over the cache:\\ $4.3\times10^9$ at $n=8192$, a quarter of the rest.
+    \item \textbf{Position.} RoPE, $\theta=5\cdot10^5$, $d_k=128$: wavelengths from 6 to 2.6 million
+          tokens. Trained at 8192; the file does not say what happens beyond.
+  \end{enumerate}
+
+  \vspace{0.4em}
+  Fields this lecture did not cover (experts, sliding window, latent cache dimension)\\
+  are the variations of Sections 1 and 3 --- each moves one of the five numbers.
+\end{frame}
+
+% =====================================================================
+\section{Bridge}
+
+\begin{frame}{Lab 3 (M3P2), this week}
+  \begin{enumerate}
+    \item RMSNorm, SwiGLU, the rotation of RoPE and GQA from the formulas of Section 1,\\
+          each tested against something independent.
+    \item One model class behind switches --- GPT-2's block or Llama's --- and a GPT of about
+          10M parameters trained on the Machado de Assis corpus of Lab 1.
+    \item Bits per byte on the Lab 1 test set, with the Lab 1 tokenizer, against the
+          interpolated trigram: the comparison announced in Week 1.
+    \item Sampling with temperature, top-$k$, top-$p$.
+    \item One switch --- learned absolute positions $\to$ RoPE --- including beyond the
+          training length.
+    \item (Optional) the KV cache, and what GQA saves in it.
+  \end{enumerate}
+
+  \vspace{0.1em}
+  \begin{block}{What to watch for is not in this lecture}
+    11 million parameters, 430 thousand training tokens: 25 parameters per token (GPT-2:
+    about 0.01). A model in that regime can memorize its training set --- and a trigram
+    that stores exact counts is a hard baseline on so little data. \hook{Module 3.}
+  \end{block}
+\end{frame}
+
+\begin{frame}{Week 4}
+  The model is fixed; the subject becomes how to train it.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item AdamW, and why weight decay is decoupled.
+    \item Warmup and cosine schedules --- Lab 3 uses them as black boxes.
+    \item Gradient clipping; mixed precision.
+    \item Reading a loss curve; diagnosing an instability.
+    \item FLOPs versus wall-clock time --- the gap opened by RMSNorm today ---\\
+          with FlashAttention as the main example.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Exercises (due with Lab 3) --- see the notes for the full statements}
+  \begin{enumerate}
+    \item RMSNorm: $\LN=\RN\circ C$; the Jacobian and its kernel; gradients orthogonal to $h$.
+    \item RoPE: prove the proposition; the $d_k=2$ case; design a previous-token head.
+    \item Wavelengths for $(10^4,64)$ and $(5\cdot10^5,128)$; what position interpolation does.
+    \item Parameter counts: Llama 2 7B, Llama 3 70B; what GQA removed; Mixtral total and active.
+    \item KV-cache arithmetic for Llama 3 8B; concurrent sequences on 80 GB; attention FLOPs
+          per generated token.
+    \item Three families: incompatible conditionals; the prefix-LM mask; encoder--decoder
+          vs.\ decoder-only in parameters and FLOPs.
+    \item Mixture of experts: load per expert; zero gradient for unselected experts; the
+          collapse loop.
+    \item Linear attention: the capacity proposition; the random-feature identity and its
+          variance.
+    \item State-space models: discretization; the gate; the decay mask; discussion.
+  \end{enumerate}
+\end{frame}
+
+% =====================================================================
+\section{Appendix: code}
+
+\begin{frame}[fragile]{RMSNorm, SwiGLU, RoPE (notes, B.1)}
+\begin{lstlisting}[style=py]
+class RMSNorm(nn.Module):
+    def forward(self, x):                                   # x: [..., d]
+        return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+class SwiGLU(nn.Module):
+    def forward(self, x):                                   # three matrices, m = 8d/3
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+def rope_tables(n, dk, theta=10000.0):
+    omega = theta ** (-torch.arange(0, dk, 2, dtype=torch.float32) / dk)
+    angles = torch.arange(n, dtype=torch.float32)[:, None] * omega[None, :]
+    return angles.cos(), angles.sin()                       # [n, dk/2] each
+
+def apply_rope(x, cos, sin):                                # x: [..., n, dk]
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    y1 = x1 * cos - x2 * sin                                # (x1 + i x2) e^{i t omega}
+    y2 = x1 * sin + x2 * cos
+    return torch.stack((y1, y2), dim=-1).flatten(-2)
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{Attention with RoPE and GQA (notes, B.2)}
+\begin{lstlisting}[style=py]
+B, n, _ = x.shape
+q = self.wq(x).view(B, n, self.h, self.dk).transpose(1, 2)       # [B, h,    n, dk]
+k = self.wk(x).view(B, n, self.hkv, self.dk).transpose(1, 2)     # [B, h_kv, n, dk]
+v = self.wv(x).view(B, n, self.hkv, self.dk).transpose(1, 2)
+
+q = apply_rope(q, self.cos[:n], self.sin[:n])     # positions enter here, in every layer;
+k = apply_rope(k, self.cos[:n], self.sin[:n])     # v is not rotated
+
+g = self.h // self.hkv                            # query heads per key-value head
+k, v = k.repeat_interleave(g, dim=1), v.repeat_interleave(g, dim=1)
+
+y = F.scaled_dot_product_attention(q, k, v, is_causal=True)       # [B, h, n, dk]
+return self.wo(y.transpose(1, 2).contiguous().view(B, n, -1))
+\end{lstlisting}
+  \vspace{0.3em}
+  A KV cache stores \texttt{k} and \texttt{v} with $h_{kv}$ heads --- \emph{before} the
+  \texttt{repeat\_interleave}.\\
+  \texttt{Llama(128256, 4096, 32, 32, 8, 14336)} has 8\,030\,261\,248 parameters.
+\end{frame}
+
+\begin{frame}[fragile]{A mixture-of-experts layer (notes, B.4)}
+\begin{lstlisting}[style=py]
+class MoE(nn.Module):
+    def __init__(self, d, m, n_experts, k):
+        super().__init__()
+        self.k = k
+        self.router = nn.Linear(d, n_experts, bias=False)        # W_r
+        self.experts = nn.ModuleList([SwiGLU(d, m) for _ in range(n_experts)])
+
+    def forward(self, x):                                        # x: [B, n, d]
+        g = self.router(x)                                       # [B, n, E]
+        top = g.topk(self.k, dim=-1)                             # k largest scores per token
+        w = torch.zeros_like(g).scatter(-1, top.indices, F.softmax(top.values, dim=-1))
+        out = torch.stack([e(x) for e in self.experts], dim=-1)  # [B, n, d, E]
+        return (out * w.unsqueeze(-2)).sum(dim=-1), w
+\end{lstlisting}
+  \vspace{0.3em}
+  Written for clarity: every expert runs on every token and the unselected ones are
+  multiplied by zero. Real implementations gather the tokens routed to each expert.\\
+  \texttt{w} is zero outside the selected experts: no gradient reaches their router scores.
+\end{frame}
+
+\begin{frame}{Proofs in the notes}
+  \begin{itemize}
+    \item \textbf{A.1} RMSNorm: image is the sphere $S^{d-1}(\sqrt d)$; Jacobian
+          $\frac{1}{\RMS(h)}\big(I-\frac1d\hat h\hat h\T\big)$.
+    \item \textbf{A.2} RoPE: $U_t\T U_s=G(s-t)$, $G(0)=I$ $\Rightarrow$ $U_t=U_0R^{\,t}$, $R$
+          orthogonal; canonical form.
+    \item \textbf{A.3} A previous-token head, explicitly: score $\sum_{i\in I}\cos(\omega_i(\Delta-1))$.
+    \item \textbf{A.4} Random features: $\E[\xi(q)\xi(k)]=e^{q\T k}$;
+          variance $e^{2q\T k}\big(e^{\|q+k\|^2}-1\big)$.
+    \item \textbf{A.5} State-space models: variation of constants; the gate
+          $1-e^{-\mathrm{softplus}(z)}=\sigma(z)$; affine maps and the parallel scan.
+    \item \textbf{A.6} A state of $b$ bits cannot copy strings with $n\log_2|\Sigma|>b$.
+  \end{itemize}
+\end{frame}
+
+\end{document}
