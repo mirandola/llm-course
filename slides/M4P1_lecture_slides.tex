@@ -1,0 +1,1676 @@
+% Slides M4P1 -- The training step: AdamW, stability, and the cost of a token
+% Large Language Models (60h) -- Module 3, lecture 1 -- Week 4
+%
+% Compile with: pdflatex M4P1_lecture_slides.tex (twice, for the table of contents)
+% Derived from the lecture notes M4P1.qmd; sections and examples match one to one.
+% One idea per frame; details and proofs are in the notes.
+% No overlays (\pause, \uncover): each frame is one page.
+
+\documentclass[11pt,aspectratio=169]{beamer}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+
+% --- Theme: deliberately neutral, to be replaced by the course's usual theme ---
+\usetheme{default}
+\usecolortheme{default}
+\useinnertheme{rectangles}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{%
+  \hfill{\scriptsize\insertsection\quad\insertframenumber/\inserttotalframenumber}\hspace{0.5em}\vspace{0.3em}}
+\setbeamertemplate{section in toc}[sections numbered]
+\setbeamercolor{block title}{bg=structure!15,fg=structure}
+\setbeamercolor{block body}{bg=structure!5}
+\setbeamertemplate{blocks}[rounded][shadow=false]
+\setbeamerfont{frametitle}{series=\bfseries}
+\setbeamertemplate{itemize item}{\textbullet}
+\setbeamertemplate{itemize subitem}{--}
+\setlength{\leftmargini}{1.2em}
+\AtBeginSection[]{\begin{frame}{Outline}\tableofcontents[currentsection]\end{frame}}
+
+% --- Python code ---
+\lstdefinestyle{py}{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  commentstyle=\color{gray!70!black}\itshape,
+  keywordstyle=\color{structure}\bfseries,
+  stringstyle=\color{red!60!black},
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  framerule=0.3pt,
+  rulecolor=\color{gray!50},
+  xleftmargin=0.5em,
+  inputencoding=utf8,
+  extendedchars=true,
+}
+
+% --- Shorthands ---
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Lc}{\mathcal{L}}
+\newcommand{\sm}{\mathrm{softmax}}
+\newcommand{\sign}{\operatorname{sign}}
+\newcommand{\mh}{\hat m}
+\newcommand{\vh}{\hat v}
+\newcommand{\Ctok}{C_{\text{tok}}}
+\newcommand{\T}{^{\top}}
+\newcommand{\dest}[1]{\textcolor{structure}{\textbf{#1}}}
+\newcommand{\hook}[1]{{\small\textcolor{gray!60!black}{\textit{#1}}}}
+
+% --- tikz styles ---
+\tikzset{
+  box/.style={draw, rounded corners=2pt, minimum width=2.9cm, minimum height=0.55cm, font=\small, fill=structure!8},
+  newbox/.style={box, fill=orange!22},
+  arr/.style={-{Latex[length=2mm]}, thick},
+  cellon/.style={fill=structure!55},
+  celloff/.style={fill=gray!22},
+}
+
+\title{The training step:\\ AdamW, stability, and the cost of a token}
+\subtitle{Large Language Models \,\textperiodcentered\, Module 3, lecture 1 (M4P1) \,\textperiodcentered\, Week 4}
+\author{Heudson Mirandola}
+\institute{Instituto de Matemática, UFRJ}
+\date{December 2026}
+
+\begin{document}
+
+\begin{frame}[plain]
+  \titlepage
+\end{frame}
+
+\begin{frame}{Where we are}
+  Weeks 2 and 3 fixed the \emph{model}. Today: the \emph{loop} that trains it.
+
+  \vspace{0.8em}
+  Lab 3 already ran that loop, with five ingredients used as black boxes:
+  \begin{enumerate}
+    \item AdamW, with weight decay on the matrices only;
+    \item a learning rate that warms up, then follows a cosine;
+    \item gradient clipping;
+    \item mixed precision;
+    \item a fused attention kernel.
+  \end{enumerate}
+
+  \vspace{0.6em}
+  Each was one line of code. Without any one of them a run fails, or costs several times
+  more. Today we open the five boxes.
+\end{frame}
+
+\begin{frame}{One idea organizes the lecture}
+  \begin{block}{}
+    \centering\large
+    Training a language model is one step repeated a million times.\\[0.5em]
+    The recipe has two jobs: keep every step \textbf{small enough to be trusted},\\
+    and make every step \textbf{as cheap as the hardware allows}.
+  \end{block}
+
+  \vspace{1em}
+  \begin{itemize}
+    \item \textbf{Trust} (Sections 2--6): the optimizer, the schedule, clipping, precision, and
+          how to tell from a loss curve what went wrong.
+    \item \textbf{Cost} (Section 7): FLOPs, memory, why time is not proportional to FLOPs, and
+          FlashAttention.
+  \end{itemize}
+
+  \vspace{0.4em}
+  Each element of the recipe, from Adam's $\epsilon$ to the tiling of FlashAttention, does
+  one of the two jobs.
+\end{frame}
+
+\begin{frame}{Objectives}
+  By the end of the lecture you should be able to
+  \begin{enumerate}
+    \item write AdamW and say how large its step is --- on the first step, in steady state,
+          in the worst case;
+    \item explain what decoupled weight decay does in a normalized network;
+    \item give three reasons for warmup and one for decay, and say what a schedule that
+          ``knows when training ends'' implies;
+    \item say what clipping does \emph{under Adam}, and implement accumulation without its
+          four classic bugs;
+    \item explain why 16-bit training works, and what stays in 32 bits;
+    \item read a loss curve: landmarks, instruments, the anatomy of a spike;
+    \item compute the FLOPs and the bytes of a training step, define MFU, and explain why
+          FlashAttention is faster while doing more arithmetic.
+  \end{enumerate}
+\end{frame}
+
+% =====================================================================
+\section{The problem}
+
+\begin{frame}[fragile]{The loop}
+\begin{lstlisting}[style=py,basicstyle=\ttfamily\fontsize{6.4}{7.8}\selectfont]
+for step in range(T):
+    for group in opt.param_groups:                           # (1) schedule: warmup, then decay
+        group["lr"] = lr_at(step)
+    x, y = get_batch()                                       # B sequences of n tokens; y is x shifted
+    with torch.autocast("cuda", dtype=torch.bfloat16):       # (2) mixed precision
+        _, loss = model(x, y)                                # (3) fused attention kernel inside
+    opt.zero_grad(set_to_none=True)
+    loss.backward()                                          # twice the cost of the forward
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # (4) clipping
+    opt.step()                                               # (5) AdamW, decay on the matrices
+\end{lstlisting}
+
+  \vspace{0.3em}
+  The plain version --- SGD, constant rate, 32 bits, attention as in Week 2 --- has the same
+  structure and is what optimization theory describes.
+
+  On a Transformer it does not train, or trains several times more slowly.\\
+  \dest{The five numbered lines are the difference.}
+\end{frame}
+
+\begin{frame}{One pass: the regime changes this week}
+  \begin{center}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    & Lab 3 & pretraining (Lab 4 onward) \\
+    \midrule
+    parameters per token & 25 & $\sim 0.01$ (GPT-2 small) \\
+    passes over the data & dozens & one \\
+    a batch is & seen before & \dest{a fresh sample} \\
+    training loss & falls; validation rises & \dest{is a validation loss} \\
+    the problem & generalization & speed of optimization \\
+    dropout & needed & zero \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.6em}
+  In one pass, $g_t = \nabla\Lc(\theta_{t-1}) + \xi_t$ with $\E[\xi_t] = 0$: the loss of the
+  next batch, measured before the step that uses it, is an unbiased estimate of $\Lc$.
+
+  \vspace{0.4em}
+  \begin{block}{}
+    One question remains: how fast does $\Lc$ fall per token and per second?\\
+    Any failure of optimization is paid in the final loss.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Two budgets}
+  A step processes $Bn$ tokens; a run of $T$ steps processes $D = TBn$.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item \dest{Token budget} $D$. Getting the most loss reduction out of $D$: steps as large
+          as can be trusted, and no larger. \hfill Sections 2--6
+    \item \dest{Time budget} $= D\,/\,$(tokens per second). Bounded by $C = 6ND$ FLOPs; the
+          fraction of the hardware's peak actually used is 20\% to 70\%. \hfill Section 7
+  \end{itemize}
+
+  \vspace{1em}
+  Week 5: given $C$, how to split it between $N$ and $D$.\\
+  The answer assumes the recipe is not the bottleneck. This week makes that true.
+\end{frame}
+
+% =====================================================================
+\section{AdamW}
+
+\begin{frame}{Why not SGD}
+  $\theta_t = \theta_{t-1}-\eta\,g_t$: one learning rate for all coordinates.\\
+  Fine for convolutional networks; far behind Adam on Transformers.
+
+  \vspace{0.8em}
+  Three explanations with empirical support, compatible with each other:
+  \begin{itemize}
+    \item \dest{Heterogeneous curvature across blocks.} Hessian spectra of embeddings,
+          query--key, value--output, MLP, gains differ by orders of magnitude
+          \hook{(Zhang et al., 2024)}.
+    \item \dest{Heavy-tailed token frequencies.} Under gradient descent the loss on rare
+          tokens falls slowly --- and most of the mass is in rare tokens
+          \hook{(Kunstner et al., 2024)}.
+    \item \dest{Heavy-tailed gradient noise.} Occasional huge gradients
+          \hook{(Zhang et al., 2020)}.
+  \end{itemize}
+
+  \vspace{0.6em}
+  No theorem. Common thread: the \emph{scale} of the gradient varies across coordinates and
+  steps for reasons unrelated to how far each parameter should move.\\
+  Adam's answer: \dest{discard the scale}.
+\end{frame}
+
+\begin{frame}{The algorithm}
+  Two exponential moving averages per coordinate (operations are coordinate-wise):
+  \[
+    m_t = \beta_1 m_{t-1} + (1-\beta_1)\,g_t,\qquad
+    v_t = \beta_2 v_{t-1} + (1-\beta_2)\,g_t^2,\qquad m_0 = v_0 = 0 .
+  \]
+  Started at zero, the weights sum to $1-\beta^t$, not 1. Remove the bias:
+  \[
+    \mh_t = \frac{m_t}{1-\beta_1^{\,t}},\qquad \vh_t = \frac{v_t}{1-\beta_2^{\,t}} .
+  \]
+  AdamW:
+  \[
+    \boxed{\;\theta_t = \theta_{t-1} - \eta_t\Big(\underbrace{\frac{\mh_t}{\sqrt{\vh_t}+\epsilon}}_{u_t}
+      + \lambda\,\theta_{t-1}\Big)\;}
+  \]
+
+  \vspace{0.2em}
+  $u_t$: the \dest{normalized update}. Cost: two extra copies of the model ($16N$ bytes in
+  all).
+\end{frame}
+
+\begin{frame}{Two windows}
+  A moving average with rate $\beta$ looks back about $1/(1-\beta)$ steps.
+
+  \vspace{0.8em}
+  \begin{center}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    & rate & window \\
+    \midrule
+    numerator $m$ & $\beta_1 = 0.9$ & 10 steps \\
+    denominator $v$, library default & $\beta_2 = 0.999$ & 1000 steps \\
+    denominator $v$, \dest{language models} & $\beta_2 = 0.95$ & \dest{20 steps} \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.8em}
+  Every published recipe for pretraining shortens the second window by a factor of fifty.
+
+  \vspace{0.4em}
+  Why: Section 6. \hook{(It is the one hyperparameter that differs from every library's
+  default.)}
+\end{frame}
+
+\begin{frame}{$\eta$ is a displacement}
+  Multiply every gradient by $c>0$: $\mh_t\to c\,\mh_t$, $\sqrt{\vh_t}\to c\sqrt{\vh_t}$, and
+  $u_t$ is \dest{unchanged}.
+
+  \vspace{0.4em}
+  The same holds coordinate by coordinate.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item Multiply the loss by 1000: same steps.
+    \item One block has gradients $10^6$ times larger than another: same steps.
+  \end{itemize}
+
+  \vspace{0.8em}
+  \begin{block}{}
+    In $\theta-\eta g$, the learning rate converts a gradient into a displacement.\\
+    In Adam, $u_t$ is dimensionless and \textbf{$\eta$ is itself a displacement}:\\
+    it has the unit of the parameter.
+  \end{block}
+
+  \vspace{0.4em}
+  How many $\eta$'s does a coordinate move per step?
+\end{frame}
+
+\begin{frame}{The size of a step}
+  \begin{block}{Proposition ($\epsilon = 0$, one coordinate, $u_t = \mh_t/\sqrt{\vh_t}$)}
+    \begin{enumerate}
+      \item \textbf{First step.} $u_1 = \sign(g_1)$: every coordinate moves by exactly
+            $\eta_1$.
+      \item \textbf{Consistent gradient.} $g_s\equiv g$ $\Rightarrow$ $u_t = \sign(g)$.
+      \item \textbf{Pure noise.} $g_s$ independent, mean 0 $\Rightarrow$ RMS of
+            $u_t\approx\sqrt{\tfrac{1-\beta_1}{1+\beta_1}} = 0.23$.
+      \item \textbf{Worst case.} If $\beta_1^2<\beta_2$, for \emph{any} gradients
+            \[
+              \frac{|m_t|}{\sqrt{v_t}}\;\le\;\frac{1-\beta_1}{\sqrt{1-\beta_2}}\cdot
+              \frac{1}{\sqrt{1-\beta_1^2/\beta_2}} .
+            \]
+    \end{enumerate}
+  \end{block}
+
+  \hook{Proofs: Appendix A.2 --- two one-liners, the variance of a moving average, and
+  Cauchy--Schwarz.}
+\end{frame}
+
+\begin{frame}{Sign descent with a signal-to-noise gate}
+  For a coordinate with gradient mean $\mu$ and standard deviation $\sigma$:
+  \[
+    \text{mean update}\;\approx\;\frac{\mu}{\sqrt{\mu^2+\sigma^2}}
+    \qquad\Longrightarrow\qquad
+    \begin{cases}
+      \text{signal: } \eta \text{ per step, whatever } |g| \\
+      \text{noise: random walk, } 0.23\,\eta \text{ per step}\\
+      \text{small } \mu/\sigma\text{: drift } \eta\,\mu/\sigma
+    \end{cases}
+  \]
+
+  \vspace{0.4em}
+  Never more than a small multiple of $\eta$:
+  \begin{center}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    $\beta_2$ (with $\beta_1 = 0.9$) & 0.999 & 0.99 & 0.95 \\
+    \midrule
+    worst case (item 4) & 7.27 & 2.35 & 1.17 \\
+    one isolated huge gradient: $(1-\beta_1)/\sqrt{1-\beta_2}$ & 3.16 & 1.00 & 0.45 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  \textbf{Seen in any run:} RMS of $|\Delta\theta_i|/\eta$ is $1.00$ on step 1 and settles
+  near $0.23$.\\
+  After the first moments, the gradient of a typical coordinate is almost all noise.
+\end{frame}
+
+\begin{frame}{What $\eta$ means, in numbers}
+  Weights are initialized with standard deviation $0.02$. Take $\eta = 6\times10^{-4}$.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item \dest{First step:} every weight moves by 3\% of the initial scale --- all at once,
+          in the direction of one batch.
+    \item \dest{Steady state:} about 0.7\% per step, mostly at random.
+    \item \dest{Over $T$ steps:} a random walk of $0.23\,\eta\sqrt T$: for $T = 10^4$, about
+          $0.014$ --- comparable to the initial scale.
+  \end{itemize}
+
+  \vspace{0.8em}
+  A heuristic, but it explains two pieces of folklore:
+  \begin{itemize}
+    \item all Transformer LMs use $\eta\in[10^{-4},10^{-3}]$, whatever the loss, data, size;
+    \item $\eta = 10^{-2}$ --- half the initial scale per step --- destroys the
+          initialization in two or three steps.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{The role of $\epsilon$}
+  \[
+    u_t = \frac{\mh_t}{\sqrt{\vh_t}+\epsilon}
+    \qquad\Longrightarrow\qquad
+    \sqrt{\vh_t}\ll\epsilon:\quad u_t\approx\mh_t/\epsilon
+    \quad\text{(gradient descent with rate } \eta/\epsilon)
+  \]
+
+  \vspace{0.6em}
+  With $\epsilon = 10^{-8}$ this almost never happens: a gradient of norm 1 over $10^8$
+  coordinates has typical coordinate $10^{-4}$.
+
+  \vspace{0.8em}
+  \begin{block}{}
+    $\epsilon$ is not a ``numerical safety constant''.\\
+    It is the gradient scale below which Adam \textbf{stops amplifying}.
+  \end{block}
+
+  \vspace{0.6em}
+  Raising it ($10^{-6}$, $10^{-5}$) caps the amplification of coordinates with tiny
+  gradients --- a standard stabilizer (Section 6).
+\end{frame}
+
+\begin{frame}{Weight decay: two things with one name}
+  SGD: penalty and shrinkage coincide,
+  $\;\theta-\eta(g+\lambda\theta) = (1-\eta\lambda)\theta-\eta g$.
+
+  \vspace{0.4em}
+  Adam: they do not. A penalty's gradient $\lambda\theta$ enters $m_t$, $v_t$ and is
+  \emph{normalized}.
+
+  \vspace{0.6em}
+  \begin{block}{Proposition ($L_2$ under Adam is not a decay)}
+    Adam on $\Lc+\tfrac\lambda2\|\theta\|^2$, coordinate with zero loss gradient:
+    update $= -\eta\,\sign(\theta_i)$.\\
+    A march to zero at speed $\eta$, \textbf{for every $\lambda>0$}.
+
+    \vspace{0.3em}
+    AdamW: $\theta_i\leftarrow(1-\eta\lambda)\theta_i$. Exponential decay, time constant
+    $1/(\eta\lambda)$ steps.
+  \end{block}
+
+  \vspace{0.4em}
+  With $L_2$, $\lambda$ is normalized away, and coordinates with large gradients are
+  regularized less.\\
+  \dest{Decoupled}: take the penalty out of the gradient; apply the shrinkage directly.
+\end{frame}
+
+\begin{frame}{What decay does in a normalized network}
+  \begin{columns}[T]
+    \begin{column}{0.60\textwidth}
+      If the output of $W$ is normalized before anything reads it,
+      $\Lc(cW) = \Lc(W)$, so
+      \[
+        \langle\nabla_W\Lc,\,W\rangle = 0,\qquad
+        \nabla_W\Lc(cW) = \tfrac1c\nabla_W\Lc(W).
+      \]
+      \begin{itemize}
+        \item Only the \emph{direction} $W/\|W\|$ matters.\\
+              Shrinking $W$ changes nothing: decay is \dest{not a regularizer} here.
+        \item A step orthogonal to $W$ \emph{increases} $\|W\|$.\\
+              Without decay the norm grows forever, and the same $\eta$ turns $W$ by a
+              smaller and smaller angle.
+      \end{itemize}
+      \hook{Exact for the joint scale of everything that writes into the stream;
+      approximate per matrix.}
+    \end{column}
+    \begin{column}{0.36\textwidth}
+      \centering
+      \begin{tikzpicture}[scale=1.05]
+        \draw[gray!50] (0,0) circle (1.6);
+        \draw[gray!50, dashed] (0,0) circle (2.15);
+        \draw[arr] (0,0) -- (1.6,0) node[midway, below] {\small $W_{t-1}$};
+        \draw[arr, orange!80!black] (1.6,0) -- (1.6,1.42) node[midway, right] {\small $-\eta u_t$};
+        \draw[arr, structure] (0,0) -- (1.6,1.42) node[midway, above left] {\small $W_t$};
+        \draw (0.55,0) arc (0:41.6:0.55);
+        \node at (0.82,0.27) {\small $\angle$};
+        \node[gray, font=\scriptsize] at (0,-1.85) {norm grows};
+      \end{tikzpicture}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{The equilibrium of the norm}
+  Decay stops the growth. The balance has a closed form.
+
+  \vspace{0.4em}
+  \begin{block}{Proposition (Kosson, Messmer, Jaggi, 2024)}
+    $W\in\R^C$ under AdamW, gradients modelled as independent noise. For
+    $\eta\lambda\ll1-\beta_1$,
+    \[
+      \|W\|_{\text{eq}}^2\approx\frac{\eta\,C}{2\lambda},\qquad
+      \angle(W_t,W_{t-1})\approx\sqrt{2\,\eta\lambda\,\frac{1-\beta_1}{1+\beta_1}},
+    \]
+    reached with time constant $\sim1/(\eta\lambda)$ steps.
+  \end{block}
+
+  \vspace{0.3em}
+  \begin{enumerate}
+    \item \dest{Same angular step for every matrix}, whatever its size or gradient scale.\\
+          $\eta = 6\times10^{-4}$, $\lambda = 0.1$: $2.5\times10^{-3}$ rad/step.
+          $\eta\lambda$ \emph{is} the effective learning rate.
+    \item \dest{$1/(\eta\lambda)\approx17{,}000$ steps to get there.} A big run lives at
+          equilibrium; Lab 4 never reaches it: do not conclude that decay is useless.
+    \item \dest{Choose $\lambda$ through the time scale}: longer runs, smaller $\lambda$
+          \hook{(Wang \& Aitchison, 2025)}.
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}{What published models use}
+  \begin{center}
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{@{}lcccclll@{}}
+    \toprule
+    & $\beta_1,\beta_2$ & $\lambda$ & clip & peak $\eta$ & warmup & decay & batch \\
+    \midrule
+    GPT-3 (2020) & 0.9, 0.95 & 0.1 & 1.0 & $0.6$--$6\times10^{-4}$ & 375M tokens & cosine, to 10\% & 0.5M--3.2M \\
+    LLaMA (2023) & 0.9, 0.95 & 0.1 & 1.0 & $1.5$--$3\times10^{-4}$ & 2000 steps & cosine to 10\% & 4M \\
+    GPT-2 small (reprod.) & 0.9, 0.95 & 0.1 & 1.0 & $6\times10^{-4}$ & 2000 steps & cosine to 10\% & 0.5M \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.6em}
+  $\epsilon = 10^{-8}$ where stated. Megatron-Turing NLG, OPT, Cerebras-GPT: the same optimizer settings.
+
+  \vspace{0.6em}
+  \begin{block}{}
+    Five years, four orders of magnitude in size: only the peak learning rate and the
+    batch size move.
+  \end{block}
+
+  \vspace{0.4em}
+  Decay only on matrices (``every tensor with $\ge2$ dimensions''); not on gains or biases.
+\end{frame}
+
+% =====================================================================
+\section{The learning-rate schedule}
+
+\begin{frame}{The shape}
+  \centering
+  \begin{tikzpicture}[xscale=10.5, yscale=3.2]
+    \draw[->] (0,0) -- (1.06,0) node[right] {\small step};
+    \draw[->] (0,0) -- (0,1.18) node[above] {\small $\eta_t$};
+    \draw[gray!40] (0,1) -- (1,1); \node[left, font=\small] at (0,1) {$\eta$};
+    \draw[gray!40] (0,0.1) -- (1,0.1); \node[left, font=\small] at (0,0.1) {$\eta/10$};
+    % cosine with warmup W = 0.04
+    \draw[very thick, structure] (0,0) -- (0.04,1);
+    \draw[very thick, structure, domain=0.04:1, samples=80] plot (\x, {0.1 + 0.45*(1 + cos(180*(\x-0.04)/0.96))});
+    % warmup-stable-decay
+    \draw[very thick, orange!85!black, dashed] (0.04,1) -- (0.8,1) -- (1,0);
+    \node[structure, font=\small] at (0.42,0.50) {warmup + cosine};
+    \node[orange!85!black, font=\small] at (0.60,1.09) {warmup -- stable -- decay};
+    \draw[gray] (0.04,0) -- (0.04,-0.04) node[below, font=\scriptsize] {$W$};
+    \draw[gray] (1,0) -- (1,-0.04) node[below, font=\scriptsize] {$T$};
+    \draw[gray] (0.8,0) -- (0.8,-0.04) node[below, font=\scriptsize] {$0.8\,T$};
+  \end{tikzpicture}
+
+  \vspace{0.4em}
+  Rises from zero over the first steps, then decreases for the rest of the run.\\
+  The two halves have different reasons.
+\end{frame}
+
+\begin{frame}{Warmup, reason 1: the first steps are full-size}
+  Item 1 of the proposition: the first update moves \emph{every} coordinate by $\eta_1$.
+  \[
+    \|\Delta\theta\| = \eta_1\sqrt N .
+  \]
+
+  GPT-2 small, $\sqrt N = 1.1\times10^4$, $\eta_1 = 6\times10^{-4}$:
+  \begin{itemize}
+    \item first step has norm $6.7$, against $\|\theta_0\|\approx0.02\sqrt N = 223$:
+          \dest{3\% of the model};
+    \item in the direction of the sign of one batch's gradient, at a random initialization;
+    \item the next steps are nearly as large: at initialization the gradient \emph{is}
+          consistent across batches (item 2), so updates add up coherently.
+  \end{itemize}
+
+  \vspace{0.6em}
+  Steady state: four times smaller, and incoherent.
+
+  \vspace{0.4em}
+  Warmup makes the first step $\eta/W$ instead of $\eta$.
+  \hook{Ma \& Yarats (2021): this is the operative reason.}
+\end{frame}
+
+\begin{frame}{Warmup, reason 2: $\vh_t$ from a handful of samples}
+  $\vh_t$ is unbiased, but for small $t$ it averages about $t$ squared gradients:\\
+  relative fluctuation $\sim\sqrt{2/t}$.
+
+  \vspace{0.6em}
+  The update divides by $\sqrt{\vh_t}$: coordinates whose $\vh_t$ is underestimated get
+  oversized steps. \hook{(The motivation of RAdam; Liu et al., 2020.)}
+
+  \vspace{1em}
+  \begin{block}{A rule that needs no tuning (Ma \& Yarats, 2021)}
+    \[
+      W = \frac{2}{1-\beta_2}
+    \]
+    $\beta_2 = 0.999$: 2000 steps --- the origin of the ubiquitous ``2000 warmup steps''.\\
+    $\beta_2 = 0.95$: 40 steps.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Warmup, reason 3: the stability threshold}
+  Gradient descent on a quadratic with curvature $h$: $x\leftarrow x-\eta hx$ converges iff
+  \[
+    \eta\,h<2 .
+  \]
+  With Adam's moving average in the numerator (Appendix A.5):
+  \[
+    \eta\,h<\frac{2+2\beta_1}{1-\beta_1} = 38\qquad(\beta_1 = 0.9),
+  \]
+  $h$ = curvature \emph{after} division by $\sqrt{\vh}$: the ``preconditioned sharpness''.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item The largest curvature changes along the trajectory. Training at $\eta$ is only
+          possible where it is below the threshold.
+    \item Kalra \& Barkeshli (2024): the main benefit of warmup is to push the iterates to
+          \dest{regions of lower curvature}, where the target $\eta$ is tolerated.
+    \item Cohen et al.\ (2022): Adam then trains with sharpness hovering at $38/\eta$.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Without warmup: a silent failure}
+  Reduced model of Lab 4 (0.8M parameters, bytes). Final loss after 120 steps, nats/byte:
+
+  \vspace{0.4em}
+  \begin{center}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    peak $\eta$ & $10^{-3}$ & $3\times10^{-3}$ & $10^{-2}$ \\
+    \midrule
+    40 warmup steps & 2.18 & 2.03 & 2.10 \\
+    no warmup & 2.09 & \dest{2.38} & \dest{2.69} \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  \begin{itemize}
+    \item With warmup: flat over a factor of ten in $\eta$. Without: no NaN, no explosion ---
+          the loss falls, more slowly. Nothing in the curve says ``failure''.
+    \item At $\eta = 10^{-2}$ the weight RMS grows $\times2.7$ in the first ten steps
+          (with warmup: $\times1.09$).
+  \end{itemize}
+
+  \begin{block}{}
+    At $\eta = 10^{-3}$ the run without warmup is as good as the other.\\
+    Warmup does not make training work. It makes a \textbf{high learning rate usable}.
+  \end{block}
+
+  \hook{How long: 0.1\% to 5\% of the run. LLaMA: 2000 of $\sim$250,000 steps. Short runs:
+  2--5\%.}
+\end{frame}
+
+\begin{frame}{Why decay: the noise floor}
+  A constant rate does not converge. On a quadratic with gradient noise of variance
+  $\sigma^2$, SGD settles at
+  \[
+    \E[\Lc]-\Lc^\star\;\approx\;\frac{\eta\,\sigma^2}{4}\quad\text{per direction}
+  \]
+  --- proportional to $\eta$, independent of the curvature (Appendix A.6).
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item Large $\eta$: fast along flat directions, high floor along sharp ones.
+    \item Small $\eta$: low floor, reached slowly.
+    \item \dest{Decay: fast travel first, low floor at the end.}
+  \end{itemize}
+
+  \vspace{0.6em}
+  Cosine from $\eta$ to $\eta/10$ (Loshchilov \& Hutter, 2017):
+  \[
+    \eta_t = \eta_{\min}+\tfrac12(\eta-\eta_{\min})\Big(1+\cos\tfrac{\pi(t-W)}{T-W}\Big).
+  \]
+  \hook{No theory singles out the cosine: a line to zero does as well or better
+  (Defazio et al., 2023; Bergsma et al., 2025).}
+\end{frame}
+
+\begin{frame}{The schedule knows when training ends}
+  The formula contains $T$. Two consequences that are easy to overlook.
+
+  \vspace{0.8em}
+  \begin{enumerate}
+    \item \dest{A loss curve under decay is not the loss curve of the model.}\\
+          Its tail bends down because the noise floor is being lowered --- not because the
+          model discovers anything.\\
+          Stop a cosine run at 60\%: much worse than a run \emph{planned} for that length.
+          Intermediate checkpoints underestimate \hook{(Hoffmann et al., 2022; Week 5)}.
+    \item \dest{Each training length needs its own run.}
+  \end{enumerate}
+
+  \vspace{0.8em}
+  \begin{block}{Warmup -- stable -- decay (Hägele et al., 2024)}
+    Constant at the peak, then a short cooldown (last 10--20\%). Matches the cosine at equal
+    budget.\\
+    The constant phase is \textbf{shared}: any checkpoint $+$ a short cooldown $=$ the model a
+    full run of that length would give. Lab 5 can pay for one run instead of two.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Batch size: three regimes}
+  Tokens per step $Bn$ set the noise of the gradient: variance $\propto1/(Bn)$, roughly.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item \dest{Noise-dominated.} Doubling the batch allows a larger $\eta$ and halves the
+          steps: same tokens, done in parallel.\\
+          SGD: $\eta\propto$ batch \hook{(Goyal et al., 2017)}. Adam: $\eta\propto\sqrt{\text{batch}}$
+          \hook{(Malladi et al., 2022)}.
+    \item \dest{Curvature-dominated.} Beyond a critical batch size the step is limited by
+          stability, not noise: tokens are wasted. The critical size grows as the loss
+          falls --- GPT-3 ramped its batch up during training.
+    \item \dest{Memory-limited.} A single GPU holds a few thousand to tens of thousands of
+          tokens; published runs use 0.5M to 4M. Remedy: accumulation (next section).
+  \end{itemize}
+\end{frame}
+
+% =====================================================================
+\section{Clipping and accumulation}
+
+\begin{frame}{Clipping by global norm}
+  \[
+    g\;\leftarrow\;g\cdot\min\Big(1,\ \frac{c}{\|g\|}\Big),\qquad\|g\|^2 = \sum_{i=1}^Ng_i^2 .
+  \]
+  One norm over \emph{all} parameters: the direction is preserved. Every recipe: $c = 1$.
+
+  \vspace{0.6em}
+  Under Adam, which already discards the scale, two cases:
+  \begin{itemize}
+    \item \dest{Every step is clipped} ($\|g_t\|>c$ always): Adam receives $c\,g_t/\|g_t\|$.\\
+          $c$ is irrelevant. What remains: each batch rescaled by its own norm ---
+          one batch, one vote.
+    \item \dest{Steps are rarely clipped} (typical norm $G<c$): clipping acts on outliers.\\
+          It caps $\kappa = \|g_t\|/G$, the ratio of an outlier to recent history ---
+          exactly what Adam is sensitive to --- at $c/G$.
+  \end{itemize}
+
+  \vspace{0.5em}
+  \begin{block}{}
+    ``Clip at 1.0'' means nothing without the typical gradient norm of the run.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Log the norm}
+  In the reduced model of Lab 4:
+  \begin{itemize}
+    \item norm about 7 at initialization;
+    \item below 1 within a few dozen steps;
+    \item around or just below 1 afterwards (one step in eight clipped, late in the run).
+  \end{itemize}
+  So the threshold 1.0 clips every early step --- equalizing the violent first phase ---
+  and is then an outlier filter.
+
+  \vspace{0.8em}
+  \begin{block}{}
+    \texttt{clip\_grad\_norm\_} \emph{returns} the norm before clipping. It costs nothing.\\
+    It is the single most informative diagnostic of a run.
+  \end{block}
+
+  \vspace{0.6em}
+  \hook{Theory beyond outliers: curvature grows with the gradient norm, so the step should
+  shrink when the gradient is large; under this ``relaxed smoothness'' clipped descent is
+  provably faster (Zhang et al., 2020).}
+\end{frame}
+
+\begin{frame}{Gradient accumulation}
+  The batch you want is $k$ times what fits. The gradient is linear:
+  \[
+    \nabla\Big(\frac1k\sum_{j=1}^k\hat\Lc^{(j)}\Big) = \frac1k\sum_{j=1}^k\nabla\hat\Lc^{(j)} .
+  \]
+  Forward and backward on each micro-batch; gradients add up in \texttt{.grad}; one optimizer
+  step every $k$.
+
+  \vspace{0.4em}
+  For a Transformer this is \dest{identical} to the large batch: nothing in the model couples
+  different sequences. Memory of one micro-batch; same time per token.
+
+  \vspace{0.6em}
+  Four details, four classic bugs:
+  \begin{enumerate}
+    \item divide each loss by $k$ \hook{(else the gradient is $k\times$ too large; Adam hides
+          it, clipping does not)};
+    \item clip \emph{after} the $k$ backward passes, on the accumulated gradient;
+    \item advance the schedule once per optimizer step;
+    \item zero the gradients after the optimizer step.
+  \end{enumerate}
+\end{frame}
+
+% =====================================================================
+\section{Mixed precision}
+
+\begin{frame}{Three formats}
+  \begin{center}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    & sign + exp.\ + mantissa & largest & smallest normal & relative spacing & digits \\
+    \midrule
+    \texttt{float32} & 1 + 8 + 23 & $3.4\times10^{38}$ & $1.2\times10^{-38}$ & $2^{-23} = 1.2\times10^{-7}$ & 7 \\
+    \texttt{float16} & 1 + 5 + 10 & $65504$ & $6.1\times10^{-5}$ & $2^{-10} = 9.8\times10^{-4}$ & 3 \\
+    \texttt{bfloat16} & 1 + 8 + 7 & $3.4\times10^{38}$ & $1.2\times10^{-38}$ & $2^{-7} = 7.8\times10^{-3}$ & 2 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item \texttt{float16}: three digits, range $6\times10^{-5}$ to $6.5\times10^4$.
+          \dest{Trades range for precision.}
+    \item \texttt{bfloat16}: \texttt{float32} with the mantissa cut to 7 bits.
+          \dest{Trades precision for range.}
+  \end{itemize}
+
+  \vspace{0.6em}
+  Why 16 bits at all: not accuracy. Matrix-multiply units run several times faster on
+  16-bit operands (T4: 65 vs.\ 8 TFLOP/s), and activations take half the memory and half
+  the memory traffic.
+\end{frame}
+
+\begin{frame}{Three ways to break (1): overflow, underflow}
+  \dest{Overflow (\texttt{float16}).} Above $65504$: infinity.
+  \begin{itemize}
+    \item Squares overflow from $256$: the sum of squares in a normalization.
+    \item Exponentials overflow from $e^{11.09}$: a softmax over logits that reach 12.
+  \end{itemize}
+  Remedy: \texttt{autocast} runs matrix products in 16 bits, and softmax, log-softmax,
+  cross-entropy, normalization, \texttt{exp}, \texttt{log}, \texttt{pow}, \texttt{sum} in 32.
+
+  \vspace{0.8em}
+  \dest{Underflow of gradients (\texttt{float16}).} The loss is a mean over $Bn$ positions:
+  logit gradients carry $1/(Bn)\approx6\times10^{-5}$ for 16k tokens --- the edge of the
+  range. Below $6\times10^{-8}$: exactly zero.
+
+  \vspace{0.3em}
+  Remedy: \textbf{loss scaling}. Multiply the loss by $S$; backpropagation is linear, so
+  every gradient is multiplied by $S$; divide by $S$ in 32 bits before the optimizer.
+
+  \vspace{0.2em}
+  \texttt{GradScaler}: $S = 2^{16}$; halve and skip the step on inf/NaN; double after 2000
+  clean steps.
+\end{frame}
+
+\begin{frame}{Three ways to break (2): absorbed updates}
+  Adding a small number to a large one does nothing below half the relative spacing:
+  \[
+    \texttt{float16}:\ 1+2.5\times10^{-4} = 1
+    \qquad\qquad
+    \texttt{bfloat16}:\ 1+3.9\times10^{-3} = 1
+  \]
+  A weight of $0.02$ receiving $0.23\,\eta\approx1.4\times10^{-4}$ changes by a relative
+  $7\times10^{-3}$: at the limit of \texttt{bfloat16} at the peak rate, far below it after
+  decay. In 16 bits the weights would stop moving.
+
+  \vspace{0.8em}
+  \begin{block}{What ``mixed'' means}
+    Weights, gradients as the optimizer sees them, and $m$, $v$: \textbf{32 bits}.\\
+    Activations of the forward pass and their gradients in the backward pass: \textbf{16 bits}.\\
+    The 32-bit copy of the weights is the real model.
+  \end{block}
+\end{frame}
+
+\begin{frame}{\texttt{bfloat16} needs no scaler; what is gained}
+  \dest{\texttt{bfloat16}}: the range of \texttt{float32}, so nothing overflows or
+  underflows. Two digits suffice for activations: the noise of the stochastic gradient is
+  orders of magnitude larger than the rounding.
+
+  \vspace{0.4em}
+  Default wherever the hardware has it: A100, L4, H100, TPUs.\\
+  Colab's T4 is one generation older: \texttt{float16} $+$ scaler. Lab 4 asks the device.
+
+  \vspace{1em}
+  \dest{Gain}: a factor 2 to 3 in throughput and half the activation memory, at no cost in
+  quality. The largest free speed-up of the lecture.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item \textbf{TF32}: 32-bit products on the fast units with a 10-bit mantissa inside:
+          \texttt{torch.set\_float32\_matmul\_precision("high")}.
+    \item \textbf{Below 16 bits}: FP8 for the matrix products, used in production
+          (DeepSeek-V3).
+  \end{itemize}
+\end{frame}
+
+% =====================================================================
+\section{Reading a loss curve}
+
+\begin{frame}{Landmarks}
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      \centering
+      \begin{tikzpicture}[xscale=1.06, yscale=0.42]
+        \draw[->] (0,2) -- (4.2,2) node[below] {\scriptsize step (log)};
+        \draw[->] (0,2) -- (0,11.9) node[above] {\scriptsize nats / token};
+        \draw[gray, dotted] (0,10.82) -- (4,10.82) node[right, font=\scriptsize] {$\ln V$};
+        \draw[gray, dashed] (0,7.4) -- (4,7.4) node[right, font=\scriptsize] {unigram};
+        \draw[gray, dashed] (0,5.6) -- (4,5.6) node[right, font=\scriptsize] {bigram};
+        \draw[very thick, structure] plot[smooth] coordinates
+          {(0,10.82) (0.5,10.6) (0.9,9.2) (1.25,7.7) (1.7,7.35) (2.1,6.6) (2.5,5.5) (3.0,4.6) (3.5,4.0) (4.0,3.55)};
+        \node[font=\scriptsize, structure] at (1.55,8.3) {shoulder};
+        \node[font=\scriptsize, structure] at (3.15,5.5) {long tail};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.51\textwidth}
+      \begin{itemize}
+        \item \dest{First value: $\ln V$} ($10.82$ for GPT-2's vocabulary). Otherwise the
+              initialization or the loss is wrong.
+        \item \dest{Unigram plateau}: token frequencies need only the output layer. Reached
+              in tens to hundreds of steps.
+        \item \dest{$n$-gram levels} (Lab 1): crossed early. A run stuck at the unigram
+              level is not using its context.
+        \item \dest{Long tail}: roughly a power of the tokens seen (Week 5). Plot with a
+              log axis.
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+  \vspace{0.5em}
+  One pass: no separate validation curve needed --- but \textbf{smoothing} is: one batch has a
+  noise of a few hundredths of a nat. A fixed held-out batch is best for comparing runs.
+\end{frame}
+
+\begin{frame}{Instruments}
+  The loss is a late and poor indicator. Log, in order of value per effort:
+  \begin{enumerate}
+    \item \dest{Gradient norm before clipping}, every step. Spikes: outlier batches. Steady
+          growth: a divergence coming. Collapse to zero: dead model or underflow.
+    \item \dest{The learning rate actually applied.} A frequent bug.
+    \item \dest{$\|\Delta W\|/\|W\|$ per tensor.} Equilibrium: the angular step, a few
+          $10^{-3}$. Much larger: rewritten each step. Much smaller: frozen.
+    \item \dest{The surprise} $\;r_t = \sqrt{\tfrac1N\sum_ig_{t,i}^2/\vh_{t-1,i}}$: the new
+          gradient in units of what Adam expects. About 1 in steady state; loss spikes
+          follow its jumps by 1--8 steps \hook{(Wortsman et al., 2023)}.
+    \item \dest{Activation statistics}: residual RMS per block, largest logit, attention
+          entropy.
+    \item \dest{Tokens per second, peak memory}: a run three times slower than it should
+          be is also a failure.
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}{A table of failures (1)}
+  \small
+  \begin{center}
+  \begin{tabular}{@{}p{3.8cm}p{5.2cm}p{4.0cm}@{}}
+    \toprule
+    What the curve shows & Likely causes & Check \\
+    \midrule
+    First loss is not $\ln V$ & initialization scale; wrong tensor in the loss; targets
+      not shifted & logits at step 0 \\[0.3em]
+    NaN or inf within a few steps & $\eta$ far too high; \texttt{float16} overflow;
+      $\log$ or division of zero & gradient norm at steps 0--5; rerun in 32 bits \\[0.3em]
+    Stays at $\ln V$ & $\eta$ is zero; gradient does not reach the parameters; optimizer
+      given the wrong parameters & $\eta_t$; gradient norm; do weights change? \\[0.3em]
+    Falls to the unigram level and stays & cannot use context (mask, positions, data), or
+      driven there by oversized early steps & attention entropy; weight norms; rerun with
+      warmup \\[0.3em]
+    Falls far \emph{below} the $n$-gram levels in a few steps & the model sees its targets:
+      mask missing, no shift, same batch repeated & prefix test of Week 2 \\[0.3em]
+    Falls, but slower than a reference & $\eta$ too low --- or too high without warmup &
+      update ratios against the reference \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{frame}
+
+\begin{frame}{A table of failures (2)}
+  \small
+  \begin{center}
+  \begin{tabular}{@{}p{3.8cm}p{5.2cm}p{4.0cm}@{}}
+    \toprule
+    What the curve shows & Likely causes & Remedy \\
+    \midrule
+    Isolated spike, then recovery & an outlier batch meeting a stale second moment &
+      clipping; $\beta_2 = 0.95$; larger $\epsilon$; clean data \\[0.3em]
+    Spike with no recovery, or steady rise & $\eta$ above the stability threshold; logit
+      growth & lower $\eta$; longer warmup; decay; restart \\[0.3em]
+    Scaler skips many steps & \texttt{float16} overflow & \texttt{bfloat16}; keep the op in
+      32 bits \\[0.3em]
+    Training falls, held-out rises & data is being repeated (Lab 3) & more data; smaller
+      model \\[0.3em]
+    Periodic pattern & data not shuffled across shards & shuffle \\[0.3em]
+    Loss fine, tokens/s is not & Section 7 & profile one step \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  \begin{block}{Two habits that prevent most of the first table}
+    \textbf{Check the landmarks} before a long run. \textbf{Overfit one batch on purpose}: a few
+    hundred steps on one fixed batch must drive the loss to nearly zero.
+  \end{block}
+\end{frame}
+
+\begin{frame}{Anatomy of a loss spike}
+  The characteristic failure of Adam-trained language models: the loss jumps within a few
+  steps, then recovers over tens to thousands of steps --- or does not.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item PaLM: about twenty spikes, with clipping on.
+    \item OPT-175B: manual restarts; clipping lowered in mid-flight from 1.0 to 0.3.
+    \item Replaying the same batches from a different state does \emph{not} reproduce the
+          spike \hook{(PaLM; Molybog et al., 2023)}.
+  \end{itemize}
+
+  \vspace{0.6em}
+  \begin{block}{}
+    Not ``bad data'' alone: an interaction between a batch and the \textbf{state of the
+    optimizer}.
+  \end{block}
+
+  \vspace{0.6em}
+  \textbf{Setup.} One coordinate, gradients of typical size $\sigma$ for a long time, so
+  $\sqrt v\approx\sigma$. At step $t_0$ a gradient $\kappa\sigma$ arrives. The numerator
+  absorbs $(1-\beta_1)$ of it at once and releases it over ten steps; the denominator
+  absorbs $(1-\beta_2)$ of its \emph{square}.
+\end{frame}
+
+\begin{frame}{What one outlier does}
+  \begin{block}{Proposition ($\Delta$ = total displacement due to the outlier)}
+    \begin{enumerate}
+      \item On the step of the outlier: $\;|u_{t_0}|\approx\dfrac{(1-\beta_1)\,\kappa}{\sqrt{\beta_2+(1-\beta_2)\kappa^2}}$.
+      \item $\kappa\ll1/\sqrt{1-\beta_2}$: $\;|\Delta|\approx\kappa\,\eta$. The outlier counts
+            $\kappa$ times: \textbf{no protection}.
+      \item $\kappa\to\infty$: $\;|u_{t_0}|\to\dfrac{1-\beta_1}{\sqrt{1-\beta_2}}$, $\quad
+            |\Delta|\to\dfrac{1-\beta_1}{\sqrt{1-\beta_2}}\cdot\dfrac{\eta}{1-\beta_1/\sqrt{\beta_2}}$.
+      \item $v$ is inflated by $1+(1-\beta_2)(\kappa^2-1)$ and recovers after
+            $\approx\ln\!\big((1-\beta_2)\kappa^2\big)/(1-\beta_2)$ steps.
+    \end{enumerate}
+  \end{block}
+
+  \begin{center}
+  \small
+  \begin{tabular}{@{}ccccc@{}}
+    \toprule
+    $\beta_2$ & first step, $|u_{t_0}|$ & total, $|\Delta|/\eta$ & saturation sets in at $\kappa$ &
+      recovery of $v$ after $\kappa = 100$ \\
+    \midrule
+    0.999 & 3.16 & 31.8 & 32 & 2300 steps \\
+    0.99 & 1.00 & 10.5 & 10 & 460 steps \\
+    0.95 & 0.45 & 5.8 & 4.5 & 124 steps \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{frame}
+
+\begin{frame}{Why $\beta_2 = 0.95$}
+  Adam's normalization is itself a clipping, coordinate by coordinate --- but a soft and a
+  late one. A gradient counts at face value up to about $1/\sqrt{1-\beta_2}$ standard
+  deviations.
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item $\beta_2 = 0.999$: cap at $32\sigma$. One outlier moves a coordinate by 32
+          learning rates, coherently.\\
+          $\eta = 6\times10^{-4}$, weights $0.02$: a relative change of order 1 in every
+          coordinate it reaches.
+    \item $\beta_2 = 0.95$: cap at $4.5\sigma$; less than 6 learning rates.
+  \end{itemize}
+
+  \vspace{0.6em}
+  \begin{block}{}
+    $\beta_2 = 0.95$ does not make the estimate of the second moment better --- it makes it
+    noisier.\\
+    It makes it \textbf{current}, and a current denominator bounds what one batch can do.
+  \end{block}
+
+  \vspace{0.4em}
+  Second benefit: the after-effect (inflated $v$, throttled learning) lasts a hundred
+  steps, not thousands.
+\end{frame}
+
+\begin{frame}{Dormant coordinates; the remedies}
+  \dest{The worst coordinates are the dormant ones.} If the gradient has been $\approx0$ for
+  a long time, $v\approx0$, $\kappa$ is effectively infinite, and \emph{any} gradient gets
+  the saturated update.
+  \begin{itemize}
+    \item The embedding row of a token unseen for thousands of steps; a rarely excited head.
+    \item A batch of unusual content wakes them all at once. Lab 4 injects one:
+          $\kappa\sim50$--$100$.
+    \item ``Out-of-date second moment'' \hook{(Wortsman et al., 2023)}.
+  \end{itemize}
+
+  \vspace{0.5em}
+  \dest{Remedies, mapped to the proposition:}
+  \begin{center}
+  \small
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    gradient clipping & caps $\kappa$ for the whole batch at $c/G$ \\
+    smaller $\beta_2$ & lowers both saturations, shortens the after-effect \\
+    larger $\epsilon$ & a floor under the denominator: dormant coordinates \\
+    smaller $\eta$ & scales everything, at the cost of speed \\
+    update clipping (StableAdamW) & shrink a tensor's rate by $\max(1,r_t)$ \\
+    data hygiene; rewind and skip & remove the cause; what PaLM did \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+\end{frame}
+
+\begin{frame}{The spike in the reduced model of Lab 4}
+  0.8M parameters, bytes, $\eta = 10^{-3}$. After 150 steps, one gradient is multiplied by
+  $\kappa = 100$; compared with the same run without the outlier.
+
+  \vspace{0.4em}
+  \begin{center}
+  \begin{tabular}{@{}cccc@{}}
+    \toprule
+    $\beta_2$ & clipping & spike on held-out loss (nats) & update RMS$/\eta$ at the event \\
+    \midrule
+    0.999 & none & $+0.74$ & 1.11 \hook{(usual: 0.2)} \\
+    0.95 & none & $+0.41$ & 0.44 \\
+    0.999 or 0.95 & 1.0 & none & 0.2--0.3 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  \begin{itemize}
+    \item The update stays large for $\sim$10 steps (momentum); 100 steps later the
+          unclipped runs have not recovered. The surprise $r_t$ exceeds 100 \emph{at} the event.
+    \item Why $1.11$ and not $3.16$: a \emph{young} average saturates lower,
+          $(1-\beta_1)\sqrt{(1-\beta_2^{\,t})/(1-\beta_2)} = 1.2$ at $t = 150$.
+          The same outlier does more damage late than early.
+    \item Clipping: typical norm $0.8$, so $\kappa$ falls from 100 to $1.3$.
+  \end{itemize}
+
+  \hook{A ``natural'' outlier (a batch of one repeated token) has $\kappa\approx50$--$75$ here: a
+  smaller spike.}
+\end{frame}
+
+\begin{frame}{Slow failures}
+  Not every instability is an event. Two slow divergences, reproduced in small models at
+  high learning rates \hook{(Wortsman et al., 2024)}:
+
+  \vspace{0.6em}
+  \begin{itemize}
+    \item \dest{Growth of the attention logits.} Query and key norms grow; the softmax
+          saturates; attention becomes one-hot; its gradient vanishes.\\
+          Remedy: normalize $q$ and $k$ before the product, with a learned temperature
+          (QK-norm).
+    \item \dest{Divergence of the output logits.} They drift to large values with no change
+          in the probabilities, until the log-softmax loses precision.\\
+          Remedies: weight decay; a penalty $\lambda_z(\log Z)^2$ (PaLM).
+  \end{itemize}
+
+  \vspace{0.8em}
+  \begin{block}{Learning-rate sensitivity}
+    The expected excess loss when $\eta$ varies over three orders of magnitude.\\
+    A good recipe makes the final loss a flat function of $\eta$. Every device of this
+    section widens the flat range --- and sensitivity grows with model size.
+  \end{block}
+\end{frame}
+
+% =====================================================================
+\section{The cost of a step}
+
+\begin{frame}{FLOPs}
+  Week 2: forward $2N$ per token, backward twice that. Keeping the attention term:
+  \[
+    \boxed{\;\Ctok = 6\,N+12\,L\,d\,n\;}\qquad\text{FLOPs per token of training.}
+  \]
+  \hook{$12Ldn$: three times the $4nd$ per layer of Week 2 --- scores against $n$ keys, weighted
+  sum of $n$ values.}
+
+  \vspace{0.6em}
+  A step costs $\Ctok\cdot Bn$; a run $\Ctok\cdot D$. The two models of Lab 4:
+
+  \begin{center}
+  \small
+  \begin{tabular}{@{}lcccccccc@{}}
+    \toprule
+    & $d$ & $L$ & $h$ & $n$ & $N$ & $6N$ & $12Ldn$ & $\Ctok$ \\
+    \midrule
+    S & 512 & 8 & 8 & 512 & 50.9M & $3.06\times10^8$ & $0.25\times10^8$ & $3.3\times10^8$ \\
+    M (GPT-2 small) & 768 & 12 & 12 & 1024 & 123.6M & $7.41\times10^8$ & $1.13\times10^8$ & $8.5\times10^8$ \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  Half of the parameters of S, a third of M, are the embedding matrix ($V = 50{,}257$).
+\end{frame}
+
+\begin{frame}{What the hardware offers, and the fraction used}
+  \begin{center}
+  \small
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    GPU & memory & peak, 16-bit & peak, 32-bit & bandwidth & \texttt{bfloat16} \\
+    \midrule
+    T4 (Colab, free) & 16 GB & 65 TFLOP/s & 8.1 & 0.32 TB/s & no \\
+    L4 & 24 GB & 121 & 30 & 0.30 TB/s & yes \\
+    A100 & 40/80 GB & 312 & 19.5 (TF32: 156) & 1.6--2.0 TB/s & yes \\
+    H100 & 80 GB & 989 & 67 (TF32: 494) & 3.4 TB/s & yes \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.3em}
+  \begin{block}{Model FLOPs utilization (PaLM; Chowdhery et al., 2022)}
+    \[
+      \text{MFU} = \frac{(\text{tokens per second})\times\Ctok}{\text{peak FLOP/s}}
+    \]
+  \end{block}
+
+  \small Reported: GPT-3 21\% \textperiodcentered{} PaLM 46\% \textperiodcentered{} LLaMA-65B
+  about 50\% \textperiodcentered{} GPT-style with FlashAttention-2 on an A100: 72\%.\\
+  Model M on an H100 at 40\%: $4.6\times10^5$ tokens/s; 10B tokens in six hours.
+\end{frame}
+
+\begin{frame}{Memory}
+  \dest{Per parameter: 16 bytes.} Weights, gradients, $m$, $v$, in 32 bits. 0.8 GB (S),
+  2.0 GB (M).
+
+  \vspace{0.5em}
+  \dest{Per token of the batch}: activations kept for the backward pass. Counted from what
+  PyTorch actually retains, for the block of Week 3:
+  \[
+    \underbrace{24\,d\,L}_{\text{blocks}}+\underbrace{V}_{\text{log-probabilities}}
+    \quad\Big(+\underbrace{n\,h\,L}_{\text{attention matrices, if materialized}}\Big)
+    \quad\text{numbers per token.}
+  \]
+
+  \begin{enumerate}
+    \item \textbf{Blocks}: 98k numbers per token (S). 16k tokens in 16 bits: 3.2 GB. Sets the
+          largest batch.
+    \item \textbf{The vocabulary term is not small}: $\ge6V$ bytes per token; 5 GB for the same
+          batch --- more than all the blocks of S.
+    \item \textbf{The quadratic term is avoidable}: for M, $nhL = 147$k per token, two thirds
+          of the rest; eight times more at $n = 8192$.
+  \end{enumerate}
+
+  \hook{Peak $\approx$ retained $+$ 30--50\%. If it does not fit: accumulation (free), 16 bits
+  (better than free), gradient checkpointing ($+\tfrac13$ compute).}
+\end{frame}
+
+\begin{frame}{Why time is not proportional to FLOPs}
+  An operation that does $F$ FLOPs and moves $M$ bytes to or from main memory:
+  \[
+    \text{time}\;\ge\;\max\Big(\frac F\pi,\ \frac Mb\Big)
+    \qquad\pi\text{: peak FLOP/s},\quad b\text{: memory bandwidth.}
+  \]
+  \dest{Arithmetic intensity} $F/M$ (FLOPs per byte). Below $\pi/b$: memory-bound, running
+  at a fraction $\frac{F/M}{\pi/b}$ of the peak.
+
+  \begin{center}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    & T4 & A100 & H100 \\
+    \midrule
+    break-even $\pi/b$, FLOPs per byte & 200 & 150--200 & 300 \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \begin{block}{}
+    A GPU must do some two hundred floating-point operations for every byte it moves,\\
+    or its arithmetic units are idle. \hfill\hook{(the roofline; Williams et al., 2009)}
+  \end{block}
+\end{frame}
+
+\begin{frame}{Two kinds of operations}
+  \begin{center}
+  \small
+  \begin{tabular}{@{}p{5.2cm}p{4.6cm}l@{}}
+    \toprule
+    & FLOPs per byte moved & runs at \\
+    \midrule
+    linear layer of width $d$, large batch, 16 bits & $\to d/2$:\ \ 256 for $d = 512$, 384 for
+      $d = 768$ & near the peak \\[0.3em]
+    element-wise: add, activation, normalization, mask & $\approx1$ & \dest{0.5\% of the peak} \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.6em}
+  Matrix products: $>99\%$ of the FLOPs. Element-wise operations: a fraction of a percent
+  of the FLOPs, a quarter of the time or more \hook{(normalization in BERT: 0.17\% of FLOPs,
+  $\sim$25\% of runtime; Ivanov et al., 2021)}.
+
+  \vspace{0.6em}
+  This explains three things at once:
+  \begin{itemize}
+    \item small models have low utilization ($d = 128$: intensity 64, memory-bound even in
+          the products);
+    \item 16 bits help beyond faster arithmetic: half the bytes;
+    \item every optimization of this section \dest{raises the arithmetic done per byte
+          moved}: fuse operations into one pass, or keep intermediates on chip.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Attention as written is the worst offender}
+  One head, four operations:
+  \[
+    S = QK\T/\sqrt{d_k}\ \longrightarrow\ \text{mask}\ \longrightarrow\ P = \sm(S)\ \longrightarrow\ O = PV .
+  \]
+  Two matrix products --- and in the middle an $n\times n$ matrix that is written, read
+  and rewritten by the mask, read and rewritten by the softmax, read by the last product,
+  and \emph{kept} for the backward pass.
+
+  \vspace{0.8em}
+  GPT-2 medium, $n = 1024$, A100, attention forward and backward (Dao et al., 2022):
+  \begin{center}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    & GFLOPs & traffic to main memory & time \\
+    \midrule
+    standard attention & 66.6 & 40.3 GB & 41.7 ms \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{0.4em}
+  At 1.5--2 TB/s, the traffic alone is half of the time or more.\\
+  \dest{The arithmetic is almost free; the time goes into moving the matrix.}
+\end{frame}
+
+\begin{frame}{The memory hierarchy, and the obstacle}
+  \begin{columns}[T]
+    \begin{column}{0.40\textwidth}
+      \centering
+      \begin{tikzpicture}[font=\small]
+        \node[draw, fill=orange!25, minimum width=1.5cm, minimum height=0.7cm] (sram) at (0,2.6) {on chip};
+        \node[draw, fill=structure!15, minimum width=3.4cm, minimum height=1.0cm] (hbm) at (0,1.1) {main memory (HBM)};
+        \node[draw, fill=gray!15, minimum width=4.6cm, minimum height=1.0cm] (ram) at (0,-0.5) {host memory};
+        \node[right, font=\scriptsize, align=left] at (0.9,2.6) {$\sim$20 MB\\ 19 TB/s};
+        \node[font=\scriptsize] at (0,0.42) {40--80 GB \textperiodcentered{} 1.5--2 TB/s};
+        \node[font=\scriptsize] at (0,-1.2) {$>$1 TB \textperiodcentered{} $\sim$13 GB/s};
+        \draw[arr] (sram) -- (hbm); \draw[arr] (hbm) -- (ram);
+      \end{tikzpicture}
+
+      \hook{A100; figures from Dao et al.\ (2022)}
+    \end{column}
+    \begin{column}{0.56\textwidth}
+      A computation whose intermediates fit on chip pays the slow memory only for inputs
+      and outputs.
+
+      \vspace{0.5em}
+      $S$ does not fit: 2 MB per head at $n = 1024$, times hundreds of heads and sequences.
+
+      \vspace{0.8em}
+      \dest{Tiles.} Matrix products have been tiled for decades. The obstacle here is the
+      softmax: the weight of column $j$ in row $i$ is
+      \[
+        \frac{e^{s_{ij}}}{\sum_{j'}e^{s_{ij'}}},
+      \]
+      and the denominator is unknown until the whole row has been seen.
+
+      \vspace{0.4em}
+      The way around: \dest{carry the normalizer along.}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Online softmax}
+  \begin{block}{Proposition}
+    One query; scores $s_1,\dots,s_n$; values $v_1,\dots,v_n$. Process the keys in blocks
+    $J_1,J_2,\dots$, keeping $(m,\ell,o)$, initially $(-\infty,0,0)$. For each block $J$, with
+    $m' = \max(m,\max_{j\in J}s_j)$:
+    \[
+      \ell' = e^{m-m'}\ell+\sum_{j\in J}e^{s_j-m'},\qquad
+      o' = \frac1{\ell'}\Big(e^{m-m'}\ell\,o+\sum_{j\in J}e^{s_j-m'}v_j\Big).
+    \]
+    After the last block: $o = \sum_j\sm(s)_j\,v_j$ \textbf{exactly}, and
+    $m+\ln\ell = \ln\sum_je^{s_j}$.
+  \end{block}
+
+  \vspace{0.3em}
+  \emph{Proof.} Invariant: $\ell = \sum_{\text{seen}}e^{s_j-m}$ and
+  $\ell\,o = \sum_{\text{seen}}e^{s_j-m}v_j$. Multiplying by $e^{m-m'}$ changes the reference
+  from $m$ to $m'$; the block adds its terms. At the end $e^{-m}$ cancels. $\square$
+
+  \vspace{0.5em}
+  \dest{$(m,\ell)$: two numbers per query summarize everything seen so far.}\\
+  \hook{Subtracting the running maximum only keeps the exponentials in range.}
+\end{frame}
+
+\begin{frame}{FlashAttention: the algorithm}
+  \begin{columns}[T]
+    \begin{column}{0.40\textwidth}
+      \centering
+      \begin{tikzpicture}[scale=0.62]
+        % grid of tiles: rows = query blocks, cols = key blocks
+        \foreach \i in {0,...,5} { \foreach \j in {0,...,5} {
+          \pgfmathparse{\j<=\i ? 1 : 0}
+          \ifnum\pgfmathresult=1
+            \fill[structure!14] (\j,-\i) rectangle ++(0.94,-0.94);
+          \else
+            \fill[gray!10] (\j,-\i) rectangle ++(0.94,-0.94);
+          \fi } }
+        \fill[orange!70] (2,-4) rectangle ++(0.94,-0.94);
+        \draw[very thick, orange!80!black] (2,0.15) -- (2.94,0.15);
+        \draw[very thick, orange!80!black] (-0.15,-4) -- (-0.15,-4.94);
+        \node[font=\scriptsize] at (3,0.75) {blocks of $K$, $V$ ($B_c$ rows)};
+        \node[font=\scriptsize, rotate=90] at (-0.75,-3) {blocks of $Q$ ($B_r$ rows)};
+        \node[font=\scriptsize, orange!80!black] at (3,-6.6) {one tile of scores, on chip};
+        \node[font=\scriptsize, gray] at (4.5,-1.45) {masked};
+      \end{tikzpicture}
+    \end{column}
+    \begin{column}{0.57\textwidth}
+      \textbf{For} each block of keys and values, loaded once;\\
+      \quad\textbf{for} each block of queries:
+      \begin{itemize}
+        \item compute the $B_r\times B_c$ tile of scores \emph{on chip};
+        \item mask and exponentiate there;
+        \item update $(m,\ell,O)$ for those queries;
+        \item discard the tile.
+      \end{itemize}
+
+      The full matrix never exists. Main memory holds $Q,K,V,O$ and $2n$ numbers. One fused
+      kernel.
+
+      \vspace{0.4em}
+      \dest{Backward.} The softmax gradient needs $P$. Do not store it: \emph{recompute} it,
+      tile by tile, from $Q$, $K$ and the stored log-normalizers,
+      $P_{ij} = \exp(s_{ij}-m_i-\ln\ell_i)$.\\
+      More arithmetic than reading $P$ --- and faster.
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{What is gained, and what is not}
+  \begin{center}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    GPT-2 medium, $n = 1024$, A100 & GFLOPs & traffic to main memory & time \\
+    \midrule
+    standard attention & 66.6 & 40.3 GB & 41.7 ms \\
+    FlashAttention & \dest{75.2} & \dest{4.4 GB} & \dest{7.3 ms} \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+  13\% \emph{more} FLOPs, nine times less traffic, almost six times faster.
+
+  \vspace{0.5em}
+  \textbf{Theorem (Dao et al., 2022).} On-chip memory $M$, $d_k\le M\le n\,d_k$: standard
+  attention needs $\Theta(n\,d_k+n^2)$ accesses to main memory; the tiled algorithm
+  $\Theta(n^2d_k^2/M)$; no exact algorithm does asymptotically better.
+
+  \vspace{0.5em}
+  \begin{itemize}
+    \item FlashAttention-2 (2024): 50--73\% of an A100's peak in the kernel. A third
+          version: H100, 8 bits.
+    \item \dest{Not gained:} the FLOPs are still quadratic in $n$. The $n^2$ leaves the
+          memory and the traffic, not the arithmetic.
+    \item \dest{Exact}: the same function, unlike the linear attention of Week 3 --- fewer
+          FLOPs, a different function, and for years no gain in wall-clock time.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{The other levers}
+  \small
+  \begin{center}
+  \begin{tabular}{@{}p{4.2cm}p{6.1cm}p{2.7cm}@{}}
+    \toprule
+    Lever & What it removes & Indicative gain \\
+    \midrule
+    16-bit \texttt{autocast} & slow arithmetic; half of the bytes & $2$--$3\times$ \\
+    fused attention kernel & the $n^2$ traffic and memory & $1.2$--$3\times$, grows with $n$ \\
+    \texttt{torch.compile} & the interpreter between operations; separate passes of
+      consecutive element-wise ops & $1.2$--$2\times$ \\
+    TF32 for what stays in 32 bits & slow arithmetic & a few \% \\
+    fused optimizer & $\sim$10 passes over $16N$ bytes per step & a few \% \\
+    data in memory; no \texttt{.item()} every step & copies and forced synchronization in the
+      loop & 0 to $2\times$ \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{-0.3em}
+  \textbf{Measuring.} A GPU is asynchronous: call \texttt{torch.cuda.synchronize()} before
+  reading the clock, and discard the first iterations. Gains do not multiply cleanly: each
+  lever exposes the next bottleneck. \dest{Measure tokens per second.}
+\end{frame}
+
+% =====================================================================
+\section{The recipe on one page}
+
+\begin{frame}{The recipe on one page}
+  \scriptsize
+  \begin{center}
+  \renewcommand{\arraystretch}{0.92}
+  \begin{tabular}{@{}p{2.9cm}lp{3.2cm}p{5.8cm}@{}}
+    \toprule
+    Element & Job & Default & What it controls \\
+    \midrule
+    Adam normalization & trust & $\beta_1 = 0.9$ & a step of about $\eta$ per coordinate,
+      whatever the gradient scale \\
+    second-moment window & trust & $\beta_2 = 0.95$ & how many standard deviations one
+      gradient can count for \\
+    $\epsilon$ & trust & $10^{-8}$ & the scale below which Adam stops amplifying \\
+    decoupled weight decay & trust & $\lambda = 0.1$, matrices & weight norms, hence the
+      angular step; time scale $1/(\eta\lambda)$ \\
+    warmup & trust & 2000 steps, or 2--5\% & the size of the first, least reliable steps \\
+    decay & trust & cosine to $\eta/10$, or WSD & the noise floor at the end \\
+    clipping & trust & global norm 1.0 & the ratio of an outlier to the typical gradient \\
+    \midrule
+    accumulation & cheap & as needed & the batch the optimizer sees, independent of memory \\
+    mixed precision & cheap & \texttt{bfloat16} (or \texttt{float16} $+$ scaler) &
+      arithmetic speed, bytes moved, activation memory \\
+    fused attention & cheap & always & $n^2$ memory and traffic \\
+    compile, fused optimizer, data in memory & cheap & on & passes over memory, interpreter
+      overhead \\
+    \bottomrule
+  \end{tabular}
+  \end{center}
+
+  \vspace{-0.4em}
+  \small Seven rows keep the step small enough to be trusted; four make it cheap. Nothing
+  here depends on the data or the model size --- only the peak $\eta$ does, and the split
+  between $N$ and $D$.
+\end{frame}
+
+% =====================================================================
+\section{Bridge}
+
+\begin{frame}{Lab 4 (M4P2), this week}
+  The model class of Lab 3, full recipe of Week 3; a stream of web text (FineWeb-Edu,
+  GPT-2's vocabulary); 51M parameters.
+  \begin{enumerate}
+    \item AdamW from the boxed formula, checked against PyTorch's; the three numbers in one
+          dimension: first step $\eta$, steady state $0.23\,\eta$, one outlier for two
+          $\beta_2$.
+    \item The budget of a step, computed before running it: parameters, FLOPs, bytes.
+    \item Tokens per second, peak memory and MFU as each lever is switched on; where the
+          memory goes.
+    \item Gradient accumulation, verified against the gradient of the large batch.
+    \item A run on a fixed time budget with every instrument attached; the landmarks on its
+          curve.
+    \item Two controlled failures and their repairs: learning rate with and without warmup;
+          a loss spike as a function of $\beta_2$, clipping and $\kappa$.
+  \end{enumerate}
+
+  \vspace{0.3em}
+  \hook{Without a GPU the notebook runs a reduced configuration on a CPU in about a quarter
+  of an hour.}
+\end{frame}
+
+\begin{frame}{Week 5}
+  A step that can be trusted, whose cost is known. Now: how to spend a budget.
+  \[
+    C = 6ND
+  \]
+  buys a large model trained briefly, or a small one trained for long.
+
+  \vspace{0.8em}
+  \begin{itemize}
+    \item Scaling laws (Kaplan et al.; Hoffmann et al.): where the optimum is.
+    \item $L(N,D) = E+A/N^\alpha+B/D^\beta$ --- $E$ is the entropy of Week 1.
+    \item The two cautions of today --- a cosine run cannot be cut short, and its tail is
+          not learning --- are what made the two papers disagree.
+    \item What goes \emph{into} $D$: filtering, deduplication, mixing.
+    \item One expository hour: today's step, distributed over many GPUs.
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Exercises (due with Lab 4) --- see the notes for the full statements}
+  \footnotesize
+  \begin{enumerate}
+    \item Moving averages: weights, mean age, variance of $\mh_t$, fluctuation of $\vh_t$.
+    \item The size of a step: prove items 1--3; drift at low signal-to-noise; Adam is not
+          invariant to rescaling a \emph{parameter}.
+    \item The worst case: prove item 4; what happens when $\beta_1^2\ge\beta_2$.
+    \item Weight decay: $L_2$ vs.\ decoupled; the equilibrium for $\beta_1 = 0$; time scales
+          for LLaMA and for Lab 4.
+    \item Stability: the thresholds 2 and $(2+2\beta)/(1-\beta)$; why Adam at constant $\eta$
+          cannot converge on a quadratic.
+    \item Schedules: mean rate of the cosine; the noise floor; tokens needed for budgets $D$
+          and $2D$ under each schedule.
+    \item Clipping and accumulation: mean of clipped vs.\ clipped mean; forgetting $1/k$.
+    \item Sixteen bits: exact integers; softmax overflow; loss scale; absorbed updates.
+    \item The budget of a step: Llama 3 8B at $n = 8192$; memory of model M on a T4.
+    \item Roofline and FlashAttention: intensity of a linear layer; the proposition in
+          full; passes over the matrix.
+    \item Discussion: what is lost with a short second-moment window.
+  \end{enumerate}
+\end{frame}
+
+% =====================================================================
+\section{Appendix: code}
+
+\begin{frame}[fragile]{B.1 AdamW from the formula}
+\begin{lstlisting}[style=py,basicstyle=\ttfamily\fontsize{6.4}{7.8}\selectfont]
+def adamw_step(p, g, state, lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0):
+    """One AdamW step on the tensor p, in place. state = {"t": 0, "m": zeros, "v": zeros}."""
+    b1, b2 = betas
+    state["t"] += 1
+    t = state["t"]
+    state["m"].mul_(b1).add_(g, alpha=1 - b1)                # m <- b1 m + (1 - b1) g
+    state["v"].mul_(b2).addcmul_(g, g, value=1 - b2)         # v <- b2 v + (1 - b2) g^2
+    m_hat = state["m"] / (1 - b1 ** t)                       # bias corrections
+    v_hat = state["v"] / (1 - b2 ** t)
+    p.mul_(1 - lr * weight_decay)                            # decoupled decay: shrink p
+    p.addcdiv_(m_hat, v_hat.sqrt().add_(eps), value=-lr)     # p <- p - lr m_hat / (sqrt(v_hat) + eps)
+\end{lstlisting}
+
+  \vspace{0.4em}
+  Against \texttt{torch.optim.AdamW} on a noisy quadratic, 200 steps: largest difference
+  $\sim10^{-16}$.
+
+  \vspace{0.4em}
+  Simulating the equilibrium of Section 2 with it ($C = 4096$, $\eta = 10^{-2}$,
+  $\lambda = 0.1$): norm $14.1$ (formula: $14.3$); angle per step $0.0102$ (formula:
+  $0.0103$).
+\end{frame}
+
+\begin{frame}[fragile]{B.3 The training step}
+\begin{lstlisting}[style=py,basicstyle=\ttfamily\fontsize{6.4}{7.8}\selectfont]
+def train_step(model, opt, scaler, micro_batches, lr, clip=1.0, amp_dtype=torch.bfloat16):
+    """One optimizer step on the mean loss of k micro-batches (a list of (x, y) pairs)."""
+    for group in opt.param_groups:             # the schedule advances once per optimizer step
+        group["lr"] = lr
+    k, total = len(micro_batches), 0.0
+    for x, y in micro_batches:
+        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+            _, loss = model(x, y)
+        scaler.scale(loss / k).backward()      # gradients add up in .grad; note the 1/k
+        total += loss.item() / k
+    scaler.unscale_(opt)                       # true units, 32 bits, before clipping
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)    # norm BEFORE clipping
+    scaler.step(opt)                           # skipped if a gradient is inf or NaN
+    scaler.update()                            # halve the scale after a skip; double every 2000 steps
+    opt.zero_grad(set_to_none=True)
+    return total, grad_norm.item()
+
+# scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))    # no-op for bfloat16
+\end{lstlisting}
+\end{frame}
+
+\begin{frame}[fragile]{B.5 Attention by tiles}
+\begin{lstlisting}[style=py,basicstyle=\ttfamily\tiny]
+def attention_tiled(Q, K, V, Br=16, Bc=16):
+    """Causal softmax attention for one head, tile by tile. Returns O and the log-normalizers m + log(l)."""
+    n, dk = Q.shape
+    O = torch.zeros(n, V.shape[1], dtype=Q.dtype)
+    l = torch.zeros(n, dtype=Q.dtype)                         # running normalizer, relative to m
+    m = torch.full((n,), float("-inf"), dtype=Q.dtype)        # running maximum
+    for j in range(0, n, Bc):                                 # outer loop: a block of keys and values
+        Kj, Vj = K[j:j + Bc], V[j:j + Bc]
+        for i in range(0, n, Br):                             # inner loop: a block of queries
+            if i + Br - 1 < j:
+                continue                                      # causal mask: this tile is entirely masked
+            S = Q[i:i + Br] @ Kj.T / math.sqrt(dk)            # the tile of scores
+            rows = torch.arange(i, min(i + Br, n))[:, None]
+            cols = torch.arange(j, min(j + Bc, n))[None, :]
+            S = S.masked_fill(cols > rows, float("-inf"))
+            m_new = torch.maximum(m[i:i + Br], S.max(dim=-1).values)
+            P = torch.exp(S - m_new[:, None])                 # unnormalized weights of this tile
+            carry = torch.exp(m[i:i + Br] - m_new) * l[i:i + Br]      # e^{m - m'} l
+            l_new = carry + P.sum(dim=-1)
+            O[i:i + Br] = (carry[:, None] * O[i:i + Br] + P @ Vj) / l_new[:, None]
+            l[i:i + Br], m[i:i + Br] = l_new, m_new
+    return O, m + torch.log(l)
+\end{lstlisting}
+\vspace{-0.3em}
+\hook{Against the materialized version ($n = 200$, $d_k = 32$): largest difference $\sim10^{-14}$.
+The real kernel does the same arithmetic with each tile on chip.}
+\end{frame}
+
+\begin{frame}{References (selection; the full list is in the notes)}
+  \scriptsize
+  \begin{itemize}
+    \item Kingma \& Ba, Adam, \emph{ICLR} 2015. Loshchilov \& Hutter, Decoupled weight decay
+          regularization, \emph{ICLR} 2019; SGDR, \emph{ICLR} 2017.
+    \item Kosson, Messmer \& Jaggi, Rotational equilibrium, \emph{ICML} 2024. Wang \&
+          Aitchison, How to set AdamW's weight decay, \emph{ICML} 2025.
+    \item Zhang et al., Why Transformers need Adam, \emph{NeurIPS} 2024. Kunstner et al.,
+          Heavy-tailed class imbalance, \emph{NeurIPS} 2024.
+    \item Ma \& Yarats, Untuned warmup, \emph{AAAI} 2021. Kalra \& Barkeshli, Why warmup the
+          learning rate?, \emph{NeurIPS} 2024. Cohen et al., Adaptive gradient methods at
+          the edge of stability, 2022.
+    \item Hägele et al., Scaling laws and compute-optimal training beyond fixed training
+          durations, \emph{NeurIPS} 2024.
+    \item Pascanu, Mikolov \& Bengio, \emph{ICML} 2013. Zhang, He, Sra \& Jadbabaie,
+          \emph{ICLR} 2020. Micikevicius et al., Mixed precision training, \emph{ICLR} 2018.
+    \item Chowdhery et al., PaLM, 2022. Wortsman et al., Stable and low-precision training,
+          \emph{NeurIPS} 2023; Small-scale proxies, \emph{ICLR} 2024. Molybog et al., A theory
+          on Adam instability, 2023.
+    \item Williams, Waterman \& Patterson, Roofline, \emph{CACM} 2009. Ivanov et al., Data
+          movement is all you need, \emph{MLSys} 2021.
+    \item Dao et al., FlashAttention, \emph{NeurIPS} 2022. Dao, FlashAttention-2,
+          \emph{ICLR} 2024.
+    \item Brown et al., GPT-3, \emph{NeurIPS} 2020. Touvron et al., LLaMA, 2023. Karpathy, A
+          recipe for training neural networks, 2019.
+  \end{itemize}
+\end{frame}
+
+\end{document}

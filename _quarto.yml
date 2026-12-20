@@ -38,6 +38,9 @@ website:
           contents:
             - notes/M2P1.qmd
             - notes/M3P1.qmd
+        - section: "Module 3 — Pretraining and scale"
+          contents:
+            - notes/M4P1.qmd
     - id: labs
       title: "Labs"
       style: docked
@@ -46,6 +49,7 @@ website:
         - labs/lab1.qmd
         - labs/lab2.qmd
         - labs/lab3.qmd
+        - labs/lab4.qmd
   page-footer:
     left: "Heudson Mirandola · Instituto de Matemática, UFRJ"
     right: "Built with Quarto"
